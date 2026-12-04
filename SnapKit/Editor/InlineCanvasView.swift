@@ -1,0 +1,785 @@
+import AppKit
+
+/// 选中标注后可拖拽的控制点；线/箭头只露出两个端点。
+private enum EditHandle: CaseIterable {
+    case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+    case lineStart, lineEnd
+
+    var affectsLeft: Bool {
+        self == .topLeft || self == .left || self == .bottomLeft
+    }
+
+    var affectsRight: Bool {
+        self == .topRight || self == .right || self == .bottomRight
+    }
+
+    var affectsTop: Bool {
+        self == .topLeft || self == .top || self == .topRight
+    }
+
+    var affectsBottom: Bool {
+        self == .bottomLeft || self == .bottom || self == .bottomRight
+    }
+
+    var cursor: NSCursor {
+        switch self {
+        case .topLeft, .bottomRight: return .crosshair
+        case .topRight, .bottomLeft: return .crosshair
+        case .top, .bottom: return .resizeUpDown
+        case .left, .right: return .resizeLeftRight
+        case .lineStart, .lineEnd: return .crosshair
+        }
+    }
+}
+
+/// 原位标注画布：截图按屏幕原始位置绘制，不压暗桌面；截图带阴影，可拖动和滚轮缩放。
+final class InlineCanvasView: NSView {
+    let sourceImage: CGImage
+
+    /// 截图在视图坐标里的位置（视图铺满目标屏幕）。
+    var imageRect: CGRect {
+        didSet {
+            // 缩放/拖动过程中不要每个事件都重算光标矩形，结束后再统一刷新。
+            if !isZooming, moveStartPoint == nil {
+                window?.invalidateCursorRects(for: self)
+            }
+            needsDisplay = true
+            onImageRectChange?()
+        }
+    }
+
+    var annotations: [Annotation] = [] {
+        didSet {
+            if let selectedIndex, !annotations.indices.contains(selectedIndex) {
+                self.selectedIndex = nil
+            }
+            needsDisplay = true
+        }
+    }
+    var selectedIndex: Int? {
+        didSet {
+            if oldValue != selectedIndex {
+                needsDisplay = true
+                window?.invalidateCursorRects(for: self)
+                widthEditSession = false
+                widthEditToken = UUID()
+            }
+            onSelectionChange?(selectedIndex)
+        }
+    }
+    var tool: AnnotationTool = .select {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+    var color: NSColor = .systemRed
+    var lineWidth: CGFloat = 4
+
+    var onAdd: ((Annotation) -> Void)?
+    var onTextRequest: ((CGPoint) -> Void)?
+    var onCancel: (() -> Void)?
+    var onLineWidthChange: ((CGFloat) -> Void)?
+    var onImageRectChange: (() -> Void)?
+    var onSelectionChange: ((Int?) -> Void)?
+    var onEditBegin: (() -> Void)?
+    var onAnnotationsChanged: (([Annotation]) -> Void)?
+
+    var statusMessage: String? {
+        didSet { needsDisplay = true }
+    }
+
+    private var draft: Annotation?
+    private var moveStartPoint: CGPoint?
+    private var moveStartRect: CGRect?
+    private var editIndex: Int?
+    private var editStartPoint: CGPoint?
+    private var editOriginal: Annotation?
+    private var editNeedsUndo = false
+    private var editCloneOnDrag = false
+    private var activeHandle: EditHandle?
+    private var widthEditSession = false
+    private var widthEditToken = UUID()
+    private var baseScale: CGFloat = 1
+    private var isZooming = false
+    private var zoomEndWorkItem: DispatchWorkItem?
+    private var zoomStatus: String?
+    private var zoomStatusToken = UUID()
+
+    var imageSize: CGSize {
+        CGSize(width: sourceImage.width, height: sourceImage.height)
+    }
+
+    init(image: CGImage, imageRect: CGRect) {
+        self.sourceImage = image
+        self.imageRect = imageRect
+        self.baseScale = imageRect.width / CGFloat(max(image.width, 1))
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var acceptsFirstResponder: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func resetCursorRects() {
+        let cursor: NSCursor
+        if tool == .select {
+            cursor = moveStartPoint == nil ? .openHand : .closedHand
+        } else {
+            cursor = .crosshair
+        }
+        addCursorRect(imageRect, cursor: cursor)
+
+        guard let selectedIndex, annotations.indices.contains(selectedIndex),
+              tool != .select else { return }
+        for (handle, point) in handlePoints(for: annotations[selectedIndex]) {
+            addCursorRect(handleRect(at: point), cursor: handle.cursor)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        // 不压暗屏幕其他内容；截图像一张 pin 在桌面上的纸，只带阴影。
+        // 缩放/拖动时临时关闭模糊阴影并降低采样质量，避免每个滚轮事件都重绘大阴影。
+        let transforming = isZooming || moveStartPoint != nil
+        ctx.saveGState()
+        ctx.interpolationQuality = transforming ? .medium : .high
+        if !transforming {
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -10),
+                blur: 30,
+                color: NSColor.black.withAlphaComponent(0.42).cgColor
+            )
+        }
+        ctx.draw(sourceImage, in: imageRect)
+        ctx.restoreGState()
+
+        // 极细的暗边只用来压住截图边缘，不抢阴影的视觉效果。
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.16).cgColor)
+        ctx.setLineWidth(1)
+        ctx.stroke(imageRect.insetBy(dx: -0.5, dy: -0.5))
+        ctx.restoreGState()
+
+        let scale = imageRect.width / max(imageSize.width, 1)
+        guard scale > 0 else { return }
+
+        ctx.saveGState()
+        ctx.clip(to: imageRect)
+        ctx.translateBy(x: imageRect.minX, y: imageRect.minY)
+        ctx.scaleBy(x: scale, y: scale)
+        AnnotationRenderer.draw(
+            annotations,
+            in: ctx,
+            source: sourceImage,
+            imageSize: imageSize,
+            scale: 1
+        )
+        if let draft {
+            AnnotationRenderer.draw(
+                draft,
+                in: ctx,
+                source: sourceImage,
+                imageSize: imageSize,
+                scale: 1
+            )
+        }
+        ctx.restoreGState()
+
+        if let selectedIndex, annotations.indices.contains(selectedIndex) {
+            drawSelection(for: annotations[selectedIndex])
+        }
+
+        if let statusMessage {
+            drawStatus(statusMessage)
+        }
+        if let zoomStatus {
+            drawZoomStatus(zoomStatus)
+        }
+    }
+
+    func imagePoint(from viewPoint: CGPoint) -> CGPoint {
+        guard imageRect.width > 0, imageRect.height > 0 else { return .zero }
+        let x = (viewPoint.x - imageRect.minX) / imageRect.width * imageSize.width
+        let y = (viewPoint.y - imageRect.minY) / imageRect.height * imageSize.height
+        return CGPoint(
+            x: min(max(0, x), imageSize.width),
+            y: min(max(0, y), imageSize.height)
+        )
+    }
+
+    func viewPoint(forImagePoint point: CGPoint) -> CGPoint {
+        guard imageSize.width > 0, imageSize.height > 0 else { return .zero }
+        return CGPoint(
+            x: imageRect.minX + point.x / imageSize.width * imageRect.width,
+            y: imageRect.minY + point.y / imageSize.height * imageRect.height
+        )
+    }
+
+    // MARK: - 鼠标
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard imageRect.contains(point) else { return }
+        window?.makeFirstResponder(self)
+
+        let imagePoint = self.imagePoint(from: point)
+
+        if tool == .select {
+            moveStartPoint = point
+            moveStartRect = imageRect
+            NSCursor.closedHand.set()
+            return
+        }
+
+        // 已选中的标注优先响应控制点：控制点在形状本体命中之上的层级。
+        if let index = selectedIndex,
+           annotations.indices.contains(index),
+           annotations[index].tool == tool,
+           let handle = hitEditHandle(at: point, annotation: annotations[index]) {
+            beginEditing(index: index, at: imagePoint, handle: handle, modifiers: event.modifierFlags)
+            activeHandle?.cursor.set()
+            return
+        }
+
+        // 当前工具与已绘制形状同类型时，优先选中它，而不是继续叠画。
+        if let index = hitIndex(at: imagePoint, tool: tool) {
+            beginEditing(index: index, at: imagePoint, handle: nil, modifiers: event.modifierFlags)
+            return
+        }
+
+        selectedIndex = nil
+
+        if tool == .text {
+            onTextRequest?(imagePoint)
+            return
+        }
+
+        var annotation = Annotation(tool: tool, start: imagePoint, end: imagePoint)
+        annotation.color = color
+        annotation.lineWidth = lineWidth
+        annotation.points = [imagePoint]
+        draft = annotation
+        needsDisplay = true
+    }
+
+    private func beginEditing(
+        index: Int,
+        at imagePoint: CGPoint,
+        handle: EditHandle?,
+        modifiers: NSEvent.ModifierFlags
+    ) {
+        selectedIndex = index
+        // 选中已有标注时，滚轮/滑杆从该标注自己的线宽继续调整。
+        lineWidth = annotations[index].lineWidth
+        onLineWidthChange?(lineWidth)
+        editIndex = index
+        editStartPoint = imagePoint
+        editOriginal = annotations[index]
+        editNeedsUndo = true
+        editCloneOnDrag = modifiers.contains(.control)
+        activeHandle = handle
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+
+        if tool == .select {
+            guard let start = moveStartPoint, let startRect = moveStartRect else { return }
+            let moved = startRect.offsetBy(dx: point.x - start.x, dy: point.y - start.y)
+            imageRect = clampedImageRect(moved)
+            return
+        }
+
+        if editIndex != nil {
+            let imagePoint = self.imagePoint(from: point)
+            guard let start = editStartPoint, let original = editOriginal else { return }
+
+            // 第一次真正拖动时才记录撤销点；Ctrl 拖拽在此时生成副本。
+            if editNeedsUndo {
+                onEditBegin?()
+                editNeedsUndo = false
+                editCloneOnDrag = editCloneOnDrag || event.modifierFlags.contains(.control)
+                if editCloneOnDrag {
+                    let clone = original
+                    annotations.append(clone)
+                    let newIndex = annotations.count - 1
+                    selectedIndex = newIndex
+                    editIndex = newIndex
+                    editOriginal = clone
+                    // 保持起始点不变，让副本在本次拖动事件里就跟随指针。
+                    editCloneOnDrag = false
+                    onAnnotationsChanged?(annotations)
+                    onSelectionChange?(newIndex)
+                }
+            }
+
+            guard let current = editOriginal,
+                  let currentIndex = editIndex,
+                  annotations.indices.contains(currentIndex) else { return }
+            let updated: Annotation
+            if let handle = activeHandle {
+                updated = resized(current, handle: handle, to: imagePoint)
+            } else {
+                updated = current.translated(
+                    byX: imagePoint.x - start.x,
+                    y: imagePoint.y - start.y
+                )
+            }
+            annotations[currentIndex] = updated
+            onAnnotationsChanged?(annotations)
+            needsDisplay = true
+            return
+        }
+
+        guard var annotation = draft else { return }
+        let imagePoint = self.imagePoint(from: point)
+        annotation.end = imagePoint
+
+        if tool == .pen || tool == .highlighter {
+            if let last = annotation.points.last {
+                let dx = imagePoint.x - last.x
+                let dy = imagePoint.y - last.y
+                if dx * dx + dy * dy > 1.5 {
+                    annotation.points.append(imagePoint)
+                }
+            } else {
+                annotation.points.append(imagePoint)
+            }
+        }
+
+        draft = annotation
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if editIndex != nil {
+            editIndex = nil
+            editStartPoint = nil
+            editOriginal = nil
+            editNeedsUndo = false
+            editCloneOnDrag = false
+            activeHandle = nil
+            needsDisplay = true
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+
+        if tool == .select {
+            moveStartPoint = nil
+            moveStartRect = nil
+            NSCursor.openHand.set()
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+            return
+        }
+
+        guard let annotation = draft else { return }
+        draft = nil
+        needsDisplay = true
+
+        guard annotation.isMeaningful else { return }
+        onAdd?(annotation)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
+
+    // MARK: - 选中与二次编辑
+
+    private func drawSelection(for annotation: Annotation) {
+        let bounds = selectionViewRect(for: annotation)
+        let path = NSBezierPath(rect: bounds)
+        path.lineWidth = 1.5
+        path.setLineDash([5, 3], count: 2, phase: 0)
+        NSColor.white.withAlphaComponent(0.9).setStroke()
+        path.stroke()
+
+        let accent = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
+        accent.lineWidth = 1
+        accent.setLineDash([4, 3], count: 2, phase: 0)
+        NSColor.systemBlue.setStroke()
+        accent.stroke()
+
+        for (handle, point) in handlePoints(for: annotation) {
+            drawHandle(at: point, active: handle == activeHandle)
+        }
+    }
+
+    private func drawHandle(at point: CGPoint, active: Bool) {
+        let rect = handleRect(at: point)
+        let path = NSBezierPath(rect: rect)
+        (active ? NSColor.controlAccentColor : NSColor.white).setFill()
+        path.fill()
+        (active ? NSColor.white : NSColor.black.withAlphaComponent(0.8)).setStroke()
+        path.lineWidth = 1.3
+        path.stroke()
+    }
+
+    private func handleRect(at point: CGPoint) -> CGRect {
+        CGRect(x: point.x - 4.5, y: point.y - 4.5, width: 9, height: 9)
+    }
+
+    private func handlePoints(for annotation: Annotation) -> [(EditHandle, CGPoint)] {
+        if annotation.tool == .line || annotation.tool == .arrow {
+            return [
+                (.lineStart, viewPoint(forImagePoint: annotation.start)),
+                (.lineEnd, viewPoint(forImagePoint: annotation.end))
+            ]
+        }
+
+        let rect = viewRect(forImageRect: geometryBounds(for: annotation))
+        let midX = rect.midX
+        let midY = rect.midY
+        return [
+            (.topLeft, CGPoint(x: rect.minX, y: rect.maxY)),
+            (.top, CGPoint(x: midX, y: rect.maxY)),
+            (.topRight, CGPoint(x: rect.maxX, y: rect.maxY)),
+            (.right, CGPoint(x: rect.maxX, y: midY)),
+            (.bottomRight, CGPoint(x: rect.maxX, y: rect.minY)),
+            (.bottom, CGPoint(x: midX, y: rect.minY)),
+            (.bottomLeft, CGPoint(x: rect.minX, y: rect.minY)),
+            (.left, CGPoint(x: rect.minX, y: midY))
+        ]
+    }
+
+    private func hitEditHandle(at viewPoint: CGPoint, annotation: Annotation) -> EditHandle? {
+        for (handle, point) in handlePoints(for: annotation) {
+            if handleRect(at: point).insetBy(dx: -4, dy: -4).contains(viewPoint) {
+                return handle
+            }
+        }
+        return nil
+    }
+
+    private func selectionViewRect(for annotation: Annotation) -> CGRect {
+        viewRect(forImageRect: geometryBounds(for: annotation)).insetBy(dx: -4, dy: -4)
+    }
+
+    private func viewRect(forImageRect rect: CGRect) -> CGRect {
+        let p1 = viewPoint(forImagePoint: CGPoint(x: rect.minX, y: rect.minY))
+        let p2 = viewPoint(forImagePoint: CGPoint(x: rect.maxX, y: rect.maxY))
+        return CGRect(
+            x: min(p1.x, p2.x),
+            y: min(p1.y, p2.y),
+            width: abs(p2.x - p1.x),
+            height: abs(p2.y - p1.y)
+        )
+    }
+
+    private func geometryBounds(for annotation: Annotation) -> CGRect {
+        switch annotation.tool {
+        case .line, .arrow:
+            return CGRect(
+                x: min(annotation.start.x, annotation.end.x),
+                y: min(annotation.start.y, annotation.end.y),
+                width: abs(annotation.end.x - annotation.start.x),
+                height: abs(annotation.end.y - annotation.start.y)
+            )
+        case .pen, .highlighter:
+            let points = annotation.points.isEmpty ? [annotation.start, annotation.end] : annotation.points
+            let xs = points.map(\.x), ys = points.map(\.y)
+            return CGRect(
+                x: xs.min() ?? 0,
+                y: ys.min() ?? 0,
+                width: (xs.max() ?? 0) - (xs.min() ?? 0),
+                height: (ys.max() ?? 0) - (ys.min() ?? 0)
+            )
+        case .text:
+            let font = NSFont.systemFont(ofSize: annotation.fontSize, weight: .semibold)
+            let width = (annotation.text as NSString).size(withAttributes: [.font: font]).width
+            return CGRect(
+                x: annotation.start.x,
+                y: annotation.start.y - annotation.fontSize,
+                width: max(4, width * max(annotation.textScaleX, 0.01)),
+                height: annotation.fontSize * 1.3
+            )
+        case .select:
+            return .zero
+        default:
+            return annotation.rect
+        }
+    }
+
+    private func resizedRect(_ rect: CGRect, handle: EditHandle, to point: CGPoint) -> CGRect {
+        var minX = rect.minX, maxX = rect.maxX
+        var minY = rect.minY, maxY = rect.maxY
+
+        if handle.affectsLeft { minX = point.x }
+        if handle.affectsRight { maxX = point.x }
+        if handle.affectsBottom { minY = point.y }
+        if handle.affectsTop { maxY = point.y }
+
+        if minX > maxX { swap(&minX, &maxX) }
+        if minY > maxY { swap(&minY, &maxY) }
+
+        let minimum: CGFloat = 2
+        if maxX - minX < minimum {
+            if handle.affectsLeft {
+                minX = maxX - minimum
+            } else {
+                maxX = minX + minimum
+            }
+        }
+        if maxY - minY < minimum {
+            if handle.affectsBottom {
+                minY = maxY - minimum
+            } else {
+                maxY = minY + minimum
+            }
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    private func resized(_ annotation: Annotation, handle: EditHandle, to point: CGPoint) -> Annotation {
+        if annotation.tool == .line || annotation.tool == .arrow {
+            var copy = annotation
+            if handle == .lineStart {
+                copy.start = point
+            } else if handle == .lineEnd {
+                copy.end = point
+            }
+            return copy
+        }
+
+        let old = geometryBounds(for: annotation)
+        let new = resizedRect(old, handle: handle, to: point)
+
+        switch annotation.tool {
+        case .pen, .highlighter:
+            var copy = annotation
+            func mapPoint(_ p: CGPoint) -> CGPoint {
+                let x = old.width > 0.001 ? new.minX + (p.x - old.minX) / old.width * new.width : new.midX
+                let y = old.height > 0.001 ? new.minY + (p.y - old.minY) / old.height * new.height : new.midY
+                return CGPoint(x: x, y: y)
+            }
+            copy.points = annotation.points.map(mapPoint)
+            copy.start = mapPoint(annotation.start)
+            copy.end = mapPoint(annotation.end)
+            return copy
+        case .text:
+            var copy = annotation
+            let fontSize = max(10, new.height / 1.3)
+            let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+            let naturalWidth = (annotation.text as NSString).size(withAttributes: [.font: font]).width
+            copy.fontSize = fontSize
+            copy.start = CGPoint(x: new.minX, y: new.minY + fontSize)
+            copy.end = copy.start
+            copy.textScaleX = naturalWidth > 0.1 ? max(0.05, new.width / naturalWidth) : 1
+            return copy
+        default:
+            var copy = annotation
+            copy.start = CGPoint(x: new.minX, y: new.minY)
+            copy.end = CGPoint(x: new.maxX, y: new.maxY)
+            return copy
+        }
+    }
+
+    private func hitIndex(at point: CGPoint, tool: AnnotationTool) -> Int? {
+        guard tool != .select else { return nil }
+        for index in annotations.indices.reversed() where annotations[index].tool == tool {
+            if hit(annotations[index], at: point) { return index }
+        }
+        return nil
+    }
+
+    private func hit(_ annotation: Annotation, at point: CGPoint) -> Bool {
+        let scale = imageRect.width / max(imageSize.width, 1)
+        let tolerance = max(3, 8 / max(scale, 0.001))
+        switch annotation.tool {
+        case .line, .arrow:
+            return distance(point, annotation.start, annotation.end) <= tolerance
+        case .pen, .highlighter:
+            let points = annotation.points.isEmpty ? [annotation.start, annotation.end] : annotation.points
+            if points.count <= 1 { return distance(point, points.first ?? .zero, points.first ?? .zero) <= tolerance }
+            for i in 0..<(points.count - 1) {
+                if distance(point, points[i], points[i + 1]) <= tolerance { return true }
+            }
+            return false
+        case .text:
+            return geometryBounds(for: annotation).insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        case .select:
+            return false
+        default:
+            return annotation.rect.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        }
+    }
+
+    private func distance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let length2 = dx * dx + dy * dy
+        guard length2 > 0.0001 else { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / length2))
+        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard imageRect.contains(point), event.scrollingDeltaY != 0 else {
+            super.scrollWheel(with: event)
+            return
+        }
+
+        // 选中标注时滚轮只调该标注的线宽；没有选中时才是缩放截图。
+        // ⌥ + 滚轮在未选中状态下保留调线宽。
+        if selectedIndex != nil || event.modifierFlags.contains(.option) {
+            let step: CGFloat = event.hasPreciseScrollingDeltas ? 0.25 : 1
+            let delta = event.scrollingDeltaY > 0 ? step : -step
+            adjustLineWidth(by: delta)
+            return
+        }
+
+        let factor: CGFloat
+        if event.hasPreciseScrollingDeltas {
+            factor = pow(1.012, event.scrollingDeltaY)
+        } else {
+            factor = pow(1.12, event.scrollingDeltaY)
+        }
+        zoom(by: factor, around: point)
+    }
+
+    private func adjustLineWidth(by delta: CGFloat) {
+        let selected = selectedIndex.flatMap { annotations.indices.contains($0) ? annotations[$0] : nil }
+        let current = selected?.lineWidth ?? lineWidth
+        let next = min(max(1, current + delta), 16)
+        guard abs(next - current) > 0.01 else { return }
+
+        // 一次滚轮手势只记录一个撤销点，避免每个事件都塞一条撤销。
+        if selected != nil, !widthEditSession {
+            onEditBegin?()
+            widthEditSession = true
+        }
+        if selected != nil {
+            let token = UUID()
+            widthEditToken = token
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.widthEditToken == token else { return }
+                self.widthEditSession = false
+            }
+        }
+
+        lineWidth = next
+        onLineWidthChange?(next)
+
+        if let selectedIndex, annotations.indices.contains(selectedIndex) {
+            annotations[selectedIndex].lineWidth = next
+            onAnnotationsChanged?(annotations)
+        }
+    }
+
+    private func zoom(by factor: CGFloat, around point: CGPoint) {
+        guard factor.isFinite, factor > 0, imageRect.width > 0 else { return }
+        let currentScale = imageRect.width / max(imageSize.width, 1)
+        let targetScale = min(max(currentScale * factor, 0.08), 4)
+        guard abs(targetScale - currentScale) > 0.0005 else { return }
+
+        isZooming = true
+        showZoomStatus(Int((targetScale / max(baseScale, 0.0001) * 100).rounded()))
+        zoomEndWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.isZooming = false
+            self.needsDisplay = true
+            self.window?.invalidateCursorRects(for: self)
+        }
+        zoomEndWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+
+        let newSize = CGSize(
+            width: imageSize.width * targetScale,
+            height: imageSize.height * targetScale
+        )
+        let relativeX = (point.x - imageRect.minX) / max(imageRect.width, 1)
+        let relativeY = (point.y - imageRect.minY) / max(imageRect.height, 1)
+        let rect = CGRect(
+            x: point.x - newSize.width * relativeX,
+            y: point.y - newSize.height * relativeY,
+            width: newSize.width,
+            height: newSize.height
+        )
+        imageRect = clampedImageRect(rect)
+    }
+
+    /// 开发期快照入口：展示与真实滚轮缩放相同的百分比提示。
+    func showZoomStatusForSnapshot(_ percent: Int) {
+        showZoomStatus(percent)
+    }
+
+    /// 开发期交互测试入口：等价于选中标注后滚动一次滚轮。
+    func adjustLineWidthForSnapshot(by delta: CGFloat) {
+        adjustLineWidth(by: delta)
+    }
+
+    private func showZoomStatus(_ percent: Int) {
+        zoomStatus = "缩放 \(percent)%"
+        needsDisplay = true
+        let token = UUID()
+        zoomStatusToken = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, self.zoomStatusToken == token else { return }
+            self.zoomStatus = nil
+            self.needsDisplay = true
+        }
+    }
+
+    private func drawZoomStatus(_ text: String) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let textSize = (text as NSString).size(withAttributes: attrs)
+        let padding = CGSize(width: 10, height: 6)
+        let size = CGSize(width: textSize.width + padding.width * 2, height: textSize.height + padding.height * 2)
+
+        // 跟随截图左上角，而不是显示器左上角；截图拖动/缩放后提示仍在截图边缘。
+        var origin = CGPoint(x: imageRect.minX + 8, y: imageRect.maxY - size.height - 8)
+        origin.x = max(imageRect.minX + 6, min(origin.x, imageRect.maxX - size.width - 6))
+        origin.y = max(imageRect.minY + 6, min(origin.y, imageRect.maxY - size.height - 6))
+        origin.x = min(max(6, origin.x), bounds.maxX - size.width - 6)
+        origin.y = min(max(6, origin.y), bounds.maxY - size.height - 6)
+
+        let rect = CGRect(origin: origin, size: size)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        NSColor.black.withAlphaComponent(0.76).setFill()
+        path.fill()
+        (text as NSString).draw(
+            at: CGPoint(x: rect.minX + padding.width, y: rect.minY + padding.height),
+            withAttributes: attrs
+        )
+    }
+
+    private func clampedImageRect(_ rect: CGRect) -> CGRect {
+        // 允许拖到边缘外，但至少留 80pt 在屏幕内，避免整张截图丢失。
+        let visible: CGFloat = 80
+        var result = rect
+        result.origin.x = min(max(result.minX, visible - result.width), bounds.width - visible)
+        result.origin.y = min(max(result.minY, visible - result.height), bounds.height - visible)
+        return result
+    }
+
+    private func drawStatus(_ text: String) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        let padding = CGSize(width: 12, height: 7)
+        let panelSize = CGSize(width: size.width + padding.width * 2, height: size.height + padding.height * 2)
+        var origin = CGPoint(x: imageRect.midX - panelSize.width / 2, y: imageRect.maxY - panelSize.height - 12)
+        origin.x = min(max(8, origin.x), bounds.maxX - panelSize.width - 8)
+        origin.y = min(max(8, origin.y), bounds.maxY - panelSize.height - 8)
+
+        let rect = CGRect(origin: origin, size: panelSize)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        NSColor.black.withAlphaComponent(0.78).setFill()
+        path.fill()
+        (text as NSString).draw(
+            at: CGPoint(x: rect.minX + padding.width, y: rect.minY + padding.height),
+            withAttributes: attrs
+        )
+    }
+}

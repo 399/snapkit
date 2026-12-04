@@ -1,0 +1,780 @@
+import AppKit
+import UniformTypeIdentifiers
+
+/// 截图后的原位编辑：截图留在桌面原位并带阴影，可拖动/滚轮缩放，保存/复制时才合成标注。
+@MainActor
+final class InlineEditorController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
+    var onClose: (() -> Void)?
+
+    private let image: CGImage
+    private let canvas: InlineCanvasView
+    private let toolbar = NSView()
+    private let stack = NSStackView()
+
+    private let toolOrder: [AnnotationTool] = [
+        .select, .rectangle, .ellipse, .line, .arrow, .pen, .highlighter, .text, .mosaic
+    ]
+    private var toolButtons: [NSButton] = []
+
+    private let palette: [NSColor] = [
+        .systemRed, .systemOrange, .systemYellow, .systemGreen, .systemBlue, .white, .black
+    ]
+    private var colorButtons: [NSButton] = []
+    private var selectedColorIndex = 0
+
+    private var annotations: [Annotation] = []
+    private var annotationClipboard: Annotation?
+    private var undoStack: [[Annotation]] = []
+    private var redoStack: [[Annotation]] = []
+
+    private var undoButton: NSButton?
+    private var redoButton: NSButton?
+    private var widthSlider: NSSlider?
+    private var ocrButton: NSButton?
+    private var mouseMonitor: Any?
+    private var keyMonitor: Any?
+    private var rightClickMonitor: Any?
+    private var activationObserver: NSObjectProtocol?
+    private var isRecognizing = false
+    private var statusToken = UUID()
+
+    private var textField: NSTextField?
+    private var textFieldPoint: CGPoint?
+    private var isCommittingText = false
+
+    init(image: CGImage, screen: NSScreen, captureRect: CGRect) {
+        self.image = image
+
+        let screenFrame = screen.frame
+        let screenBounds = CGRect(origin: .zero, size: screenFrame.size)
+        let local = CGRect(
+            x: captureRect.minX - screenFrame.minX,
+            y: captureRect.minY - screenFrame.minY,
+            width: captureRect.width,
+            height: captureRect.height
+        )
+        let clipped = local.intersection(screenBounds)
+        let imageRect: CGRect
+        if clipped.width >= 2, clipped.height >= 2 {
+            imageRect = clipped
+        } else {
+            let scale = min(screenBounds.width / CGFloat(image.width), screenBounds.height / CGFloat(image.height))
+            let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+            imageRect = CGRect(
+                x: screenBounds.midX - size.width / 2,
+                y: screenBounds.midY - size.height / 2,
+                width: size.width,
+                height: size.height
+            )
+        }
+
+        self.canvas = InlineCanvasView(image: image, imageRect: imageRect)
+
+        let window = InlineEditorWindow(
+            contentRect: screenFrame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        super.init(window: window)
+
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.sharingType = .readOnly
+        window.level = .screenSaver
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
+        window.delegate = self
+        window.keyHandler = { [weak self] event in
+            self?.handleKey(event) ?? false
+        }
+
+        canvas.frame = CGRect(origin: .zero, size: screenFrame.size)
+        canvas.autoresizingMask = [.width, .height]
+        window.contentView = canvas
+
+        canvas.onAdd = { [weak self] annotation in self?.add(annotation) }
+        canvas.onTextRequest = { [weak self] point in self?.beginText(at: point) }
+        canvas.onCancel = { [weak self] in self?.handleEscape() }
+        canvas.onLineWidthChange = { [weak self] width in
+            self?.widthSlider?.doubleValue = width
+        }
+        canvas.onEditBegin = { [weak self] in self?.pushUndoSnapshot() }
+        canvas.onAnnotationsChanged = { [weak self] updated in
+            guard let self else { return }
+            self.annotations = updated
+            self.updateHistoryButtons()
+        }
+        canvas.onImageRectChange = { [weak self] in
+            guard let self else { return }
+            self.layoutToolbar()
+            self.updateTextFieldPosition()
+            self.updateToolbarVisibilityAtCurrentMouse()
+        }
+
+        buildToolbar()
+        toolbar.isHidden = true
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+            self?.updateToolbarVisibility(for: event)
+            return event
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self,
+                  self.window?.isVisible == true,
+                  event.keyCode == 53,
+                  NSApp.modalWindow == nil else { return event }
+            // Esc 在任何时候都取消整个截图，包括文字输入中和正在识别时。
+            self.close()
+            return nil
+        }
+        rightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown]) { [weak self] event in
+            guard let self,
+                  let window = self.window,
+                  window.isVisible,
+                  event.window === window,
+                  self.textField == nil else { return event }
+            // 非编辑状态右键取消；文字输入中把右键留给文本编辑器。
+            self.close()
+            return nil
+        }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in
+                self?.cancelIfOtherAppActivated(note)
+            }
+        }
+        updateToolButtons()
+        updateColorButtons()
+        updateHistoryButtons()
+        window.makeFirstResponder(canvas)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        layoutToolbar()
+        updateToolbarVisibilityAtCurrentMouse()
+        window?.makeKeyAndOrderFront(nil)
+        window?.sharingType = .readOnly
+        NSApp.activate(ignoringOtherApps: true)
+        window?.orderFrontRegardless()
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(canvas)
+        canvas.needsDisplay = true
+        // 窗口真正上屏后再按鼠标位置更新一次，避免启动时指针已在截图内但工具栏仍隐藏。
+        updateToolbarVisibilityAtCurrentMouse()
+    }
+
+    // MARK: - 工具条
+
+    private func buildToolbar() {
+        toolbar.wantsLayer = true
+        toolbar.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        toolbar.layer?.cornerRadius = 13
+        toolbar.layer?.masksToBounds = false
+        toolbar.layer?.borderWidth = 1
+        toolbar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.7).cgColor
+        toolbar.layer?.shadowColor = NSColor.black.cgColor
+        toolbar.layer?.shadowOpacity = 0.28
+        toolbar.layer?.shadowRadius = 14
+        toolbar.layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+
+        for (index, tool) in toolOrder.enumerated() {
+            let button = iconButton(
+                symbol: tool.symbolName,
+                tooltip: tool.title,
+                tag: index,
+                action: #selector(selectTool(_:))
+            )
+            toolButtons.append(button)
+            stack.addArrangedSubview(button)
+        }
+
+        let ocr = iconButton(
+            symbol: "doc.text.magnifyingglass",
+            tooltip: "识别文字并复制",
+            action: #selector(recognizeText)
+        )
+        ocrButton = ocr
+        stack.addArrangedSubview(ocr)
+
+        stack.addArrangedSubview(separator())
+
+        for (index, color) in palette.enumerated() {
+            let button = colorButton(color: color, tag: index)
+            colorButtons.append(button)
+            stack.addArrangedSubview(button)
+        }
+
+        let slider = NSSlider(value: 4, minValue: 1, maxValue: 16, target: self, action: #selector(changeWidth(_:)))
+        slider.controlSize = .small
+        slider.toolTip = "线条粗细（选中标注后滚轮也可调节）"
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: 62).isActive = true
+        widthSlider = slider
+        stack.addArrangedSubview(slider)
+
+        stack.addArrangedSubview(separator())
+
+        let undo = iconButton(symbol: "arrow.uturn.backward", tooltip: "撤销 ⌘Z", action: #selector(undoAction))
+        let redo = iconButton(symbol: "arrow.uturn.forward", tooltip: "重做 ⇧⌘Z", action: #selector(redoAction))
+        undoButton = undo
+        redoButton = redo
+        stack.addArrangedSubview(undo)
+        stack.addArrangedSubview(redo)
+
+        stack.addArrangedSubview(separator())
+
+        stack.addArrangedSubview(iconButton(
+            symbol: "square.and.arrow.down",
+            tooltip: "保存 PNG（⌘S）",
+            action: #selector(saveAction)
+        ))
+        stack.addArrangedSubview(iconButton(
+            symbol: "doc.on.doc",
+            tooltip: "复制并关闭（↩ / ⌘C）",
+            action: #selector(copyAndClose)
+        ))
+        let closeButton = iconButton(symbol: "xmark", tooltip: "取消（Esc）", action: #selector(cancelAction))
+        closeButton.contentTintColor = .systemRed
+        stack.addArrangedSubview(closeButton)
+
+        // 先关闭 autoresizing，避免 StackView 初始宽度 0 与内部约束打架。
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.frame = CGRect(x: 0, y: 0, width: 760, height: 52)
+        toolbar.addSubview(stack)
+        canvas.addSubview(toolbar)
+
+        let fit = stack.fittingSize
+        let width = fit.width > 200 ? ceil(fit.width) : 760
+        let size = CGSize(width: max(320, width), height: 52)
+        toolbar.frame = CGRect(origin: .zero, size: size)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: toolbar.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor)
+        ])
+    }
+
+    private func iconButton(
+        symbol: String,
+        tooltip: String,
+        tag: Int = 0,
+        action: Selector
+    ) -> NSButton {
+        let button = NSButton()
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        if button.image == nil { button.title = tooltip }
+        button.imagePosition = .imageOnly
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.target = self
+        button.action = action
+        button.tag = tag
+        button.toolTip = tooltip
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 6
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        return button
+    }
+
+    private func colorButton(color: NSColor, tag: Int) -> NSButton {
+        let button = NSButton()
+        button.title = ""
+        button.isBordered = false
+        button.target = self
+        button.action = #selector(selectColor(_:))
+        button.tag = tag
+        button.toolTip = "颜色"
+        button.wantsLayer = true
+        button.layer?.backgroundColor = color.cgColor
+        button.layer?.cornerRadius = 8
+        button.layer?.borderWidth = 1
+        button.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        return button
+    }
+
+    private func separator() -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.7).cgColor
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        view.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        return view
+    }
+
+    private func layoutToolbar() {
+        canvas.layoutSubtreeIfNeeded()
+        let size = toolbar.frame.size
+        let margin: CGFloat = 12
+        let gap: CGFloat = 12
+        let rect = canvas.imageRect
+
+        var origin = CGPoint(
+            x: rect.midX - size.width / 2,
+            y: rect.minY - gap - size.height
+        )
+        if origin.y < margin {
+            origin.y = rect.maxY + gap
+            if origin.y + size.height > canvas.bounds.maxY - margin {
+                origin.y = max(margin, rect.minY + gap)
+            }
+        }
+        origin.x = min(max(margin, origin.x), canvas.bounds.maxX - size.width - margin)
+        toolbar.frame.origin = origin
+    }
+
+    // MARK: - 工具栏显隐
+
+    private func updateToolbarVisibility(for event: NSEvent) {
+        guard let window, event.window === window else { return }
+        let point = canvas.convert(event.locationInWindow, from: nil)
+        updateToolbarVisibility(at: point)
+    }
+
+    private func updateToolbarVisibilityAtCurrentMouse() {
+        guard let window else { return }
+        let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        updateToolbarVisibility(at: canvas.convert(windowPoint, from: nil))
+    }
+
+    private func updateToolbarVisibility(at point: CGPoint) {
+        // 截图区域和工具条都算“截图界面”内；从一个移到另一个时不会闪掉。
+        let imageHotZone = canvas.imageRect.insetBy(dx: -8, dy: -8)
+        let toolbarHotZone = toolbar.frame.insetBy(dx: -8, dy: -8)
+        setToolbarVisible(imageHotZone.contains(point) || toolbarHotZone.contains(point))
+    }
+
+    private func setToolbarVisible(_ visible: Bool) {
+        let shouldShow = visible || textField != nil
+        if toolbar.isHidden == shouldShow {
+            toolbar.isHidden = !shouldShow
+        }
+    }
+
+    // MARK: - 工具栏动作
+
+    @objc private func selectTool(_ sender: NSButton) {
+        guard sender.tag >= 0, sender.tag < toolOrder.count else { return }
+        finishTextEditing(commit: true)
+        canvas.tool = toolOrder[sender.tag]
+        canvas.selectedIndex = nil
+        updateToolButtons()
+        window?.makeFirstResponder(canvas)
+    }
+
+    @objc private func selectColor(_ sender: NSButton) {
+        guard sender.tag >= 0, sender.tag < palette.count else { return }
+        selectedColorIndex = sender.tag
+        canvas.color = palette[sender.tag]
+        if let index = canvas.selectedIndex, annotations.indices.contains(index) {
+            pushUndoSnapshot()
+            annotations[index].color = palette[sender.tag]
+            canvas.annotations = annotations
+        }
+        updateColorButtons()
+        window?.makeFirstResponder(canvas)
+    }
+
+    @objc private func changeWidth(_ sender: NSSlider) {
+        let width = CGFloat(sender.doubleValue)
+        canvas.lineWidth = width
+        if let index = canvas.selectedIndex, annotations.indices.contains(index) {
+            pushUndoSnapshot()
+            annotations[index].lineWidth = width
+            canvas.annotations = annotations
+        }
+        window?.makeFirstResponder(canvas)
+    }
+
+    private func updateToolButtons() {
+        for (index, button) in toolButtons.enumerated() {
+            let active = toolOrder[index] == canvas.tool
+            button.contentTintColor = active ? .controlAccentColor : .labelColor
+            button.layer?.backgroundColor = active
+                ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+
+    private func updateColorButtons() {
+        for (index, button) in colorButtons.enumerated() {
+            button.layer?.borderWidth = index == selectedColorIndex ? 2 : 1
+            button.layer?.borderColor = index == selectedColorIndex
+                ? NSColor.controlAccentColor.cgColor
+                : NSColor.separatorColor.withAlphaComponent(0.5).cgColor
+        }
+    }
+
+    private func updateHistoryButtons() {
+        undoButton?.isEnabled = !undoStack.isEmpty
+        redoButton?.isEnabled = !redoStack.isEmpty
+    }
+
+    // MARK: - 标注
+
+    private func pushUndoSnapshot() {
+        undoStack.append(annotations)
+        if undoStack.count > 100 { undoStack.removeFirst() }
+        redoStack.removeAll()
+        updateHistoryButtons()
+    }
+
+    private func add(_ annotation: Annotation) {
+        pushUndoSnapshot()
+        annotations.append(annotation)
+        canvas.annotations = annotations
+    }
+
+    private func deleteSelectedAnnotation() {
+        guard let index = canvas.selectedIndex, annotations.indices.contains(index) else {
+            NSSound.beep()
+            return
+        }
+        pushUndoSnapshot()
+        annotations.remove(at: index)
+        canvas.selectedIndex = nil
+        canvas.annotations = annotations
+    }
+
+    private func copySelectedAnnotation() {
+        guard let index = canvas.selectedIndex, annotations.indices.contains(index) else {
+            NSSound.beep()
+            return
+        }
+        annotationClipboard = annotations[index]
+    }
+
+    private func pasteAnnotation() {
+        guard var copy = annotationClipboard else {
+            NSSound.beep()
+            return
+        }
+        pushUndoSnapshot()
+        copy = copy.translated(byX: 24, y: -24)
+        annotations.append(copy)
+        canvas.annotations = annotations
+        canvas.selectedIndex = annotations.count - 1
+    }
+
+    @objc private func undoAction() {
+        guard let previous = undoStack.popLast() else {
+            NSSound.beep()
+            return
+        }
+        redoStack.append(annotations)
+        annotations = previous
+        canvas.selectedIndex = nil
+        canvas.annotations = annotations
+        updateHistoryButtons()
+    }
+
+    @objc private func redoAction() {
+        guard let next = redoStack.popLast() else {
+            NSSound.beep()
+            return
+        }
+        undoStack.append(annotations)
+        annotations = next
+        canvas.selectedIndex = nil
+        canvas.annotations = annotations
+        updateHistoryButtons()
+    }
+
+    private func updateTextFieldPosition() {
+        guard let field = textField, let point = textFieldPoint else { return }
+        let anchor = canvas.viewPoint(forImagePoint: point)
+        var origin = CGPoint(x: anchor.x, y: anchor.y - 14)
+        origin.x = min(max(8, origin.x), canvas.bounds.width - field.frame.width - 8)
+        origin.y = min(max(8, origin.y), canvas.bounds.height - field.frame.height - 8)
+        field.frame.origin = origin
+    }
+
+    private func beginText(at point: CGPoint) {
+        finishTextEditing(commit: true)
+
+        let field = NSTextField()
+        field.delegate = self
+        field.font = .systemFont(ofSize: 15)
+        field.textColor = canvas.color
+        field.placeholderString = "输入文字，回车确认"
+        field.focusRingType = .none
+        field.bezelStyle = .roundedBezel
+        field.target = self
+        field.action = #selector(textFieldSubmitted)
+
+        let anchor = canvas.viewPoint(forImagePoint: point)
+        var frame = CGRect(x: anchor.x, y: anchor.y - 14, width: 240, height: 28)
+        frame.origin.x = min(max(8, frame.minX), canvas.bounds.width - frame.width - 8)
+        frame.origin.y = min(max(8, frame.minY), canvas.bounds.height - frame.height - 8)
+        field.frame = frame
+
+        canvas.addSubview(field, positioned: .above, relativeTo: toolbar)
+        textField = field
+        textFieldPoint = point
+        window?.makeFirstResponder(field)
+    }
+
+    @objc private func textFieldSubmitted() {
+        finishTextEditing(commit: true)
+    }
+
+    private func finishTextEditing(commit: Bool) {
+        guard !isCommittingText, let field = textField else { return }
+        isCommittingText = true
+        defer { isCommittingText = false }
+
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let point = textFieldPoint
+        field.removeFromSuperview()
+        textField = nil
+        textFieldPoint = nil
+
+        if commit, !text.isEmpty, let point {
+            var annotation = Annotation(tool: .text, start: point, end: point)
+            annotation.text = text
+            annotation.color = canvas.color
+            annotation.fontSize = max(20, canvas.imageSize.height * 0.024)
+            add(annotation)
+        }
+        window?.makeFirstResponder(canvas)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        finishTextEditing(commit: true)
+    }
+
+    // MARK: - 输出
+
+    private func renderedImage() -> CGImage? {
+        ImageExporter.render(image: image, annotations: annotations)
+    }
+
+    @objc private func copyAndClose() {
+        finishTextEditing(commit: true)
+        guard let final = renderedImage() else {
+            NSSound.beep()
+            return
+        }
+        ImageExporter.copyToPasteboard(final)
+        close()
+    }
+
+    @objc private func saveAction() {
+        finishTextEditing(commit: true)
+        guard let final = renderedImage() else {
+            NSSound.beep()
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = ImageExporter.defaultFileName()
+        panel.canCreateDirectories = true
+        if let directory = Prefs.saveDirectory {
+            panel.directoryURL = directory
+        }
+
+        // 浮层是 screenSaver 级别，会盖住保存面板；先收起，取消后再恢复。
+        window?.orderOut(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        let response = panel.runModal()
+        guard response == .OK, let url = panel.url else {
+            restoreWindow()
+            return
+        }
+
+        do {
+            try ImageExporter.savePNG(final, to: url)
+            Prefs.saveDirectory = url.deletingLastPathComponent()
+            close()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "保存失败"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            restoreWindow()
+        }
+    }
+
+    @objc private func cancelAction() {
+        close()
+    }
+
+    private func restoreWindow() {
+        window?.orderFrontRegardless()
+        window?.makeKeyAndOrderFront(nil)
+        window?.sharingType = .readOnly
+        NSApp.activate(ignoringOtherApps: true)
+        window?.orderFrontRegardless()
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(canvas)
+        canvas.needsDisplay = true
+        // 窗口真正上屏后再按鼠标位置更新一次，避免启动时指针已在截图内但工具栏仍隐藏。
+        updateToolbarVisibilityAtCurrentMouse()
+    }
+
+    // MARK: - 键盘
+
+    // MARK: - 文字识别
+
+    @objc private func recognizeText() {
+        guard !isRecognizing else { return }
+        isRecognizing = true
+        ocrButton?.isEnabled = false
+        showStatus("正在识别文字…")
+
+        let image = self.image
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let text = TextRecognizer.recognize(image)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isRecognizing = false
+                self.ocrButton?.isEnabled = true
+
+                guard !text.isEmpty else {
+                    NSSound.beep()
+                    self.showStatus("未识别到文字")
+                    return
+                }
+
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+                let lineCount = text.split(separator: "\n").count
+                self.showStatus("已识别 \(lineCount) 行，文字已复制")
+            }
+        }
+    }
+
+    private func showStatus(_ text: String) {
+        let token = UUID()
+        statusToken = token
+        canvas.statusMessage = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
+            guard let self, self.statusToken == token else { return }
+            self.canvas.statusMessage = nil
+        }
+    }
+
+    private func handleEscape() {
+        // Esc 永远取消当前截图；如果正在输入文字，先丢弃未提交文字。
+        if textField != nil {
+            finishTextEditing(commit: false)
+        }
+        close()
+    }
+
+    private func cancelIfOtherAppActivated(_ note: Notification) {
+        guard Prefs.cancelOnAppSwitch, window?.isVisible == true else { return }
+        let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            ?? NSWorkspace.shared.frontmostApplication
+        guard let activated,
+              activated.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+        close()
+    }
+
+    private func handleKey(_ event: NSEvent) -> Bool {
+        if event.keyCode == 53 {
+            handleEscape()
+            return true
+        }
+
+        // 正在输入文字时，把按键留给文本编辑器。
+        if let responder = window?.firstResponder, responder is NSTextView {
+            return false
+        }
+
+        if event.keyCode == 36 || event.keyCode == 76 {
+            copyAndClose()
+            return true
+        }
+
+        if event.keyCode == 51 || event.keyCode == 117 {
+            if canvas.selectedIndex != nil {
+                deleteSelectedAnnotation()
+                return true
+            }
+            return false
+        }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.control), flags.contains(.shift) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c":
+                copySelectedAnnotation()
+                return true
+            case "v":
+                pasteAnnotation()
+                return true
+            default:
+                break
+            }
+        }
+
+        guard flags.contains(.command) else { return false }
+
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "c":
+            copyAndClose()
+            return true
+        case "s":
+            saveAction()
+            return true
+        case "z":
+            if flags.contains(.shift) { redoAction() } else { undoAction() }
+            return true
+        default:
+            return false
+        }
+    }
+
+    override func close() {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+            self.mouseMonitor = nil
+        }
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let rightClickMonitor {
+            NSEvent.removeMonitor(rightClickMonitor)
+            self.rightClickMonitor = nil
+        }
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
+        onClose?()
+        onClose = nil
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        layoutToolbar()
+    }
+}
