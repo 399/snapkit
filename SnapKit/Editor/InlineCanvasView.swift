@@ -3,7 +3,7 @@ import AppKit
 /// 选中标注后可拖拽的控制点；线/箭头只露出两个端点。
 private enum EditHandle: CaseIterable {
     case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
-    case lineStart, lineEnd
+    case lineStart, lineEnd, rotate
 
     var affectsLeft: Bool {
         self == .topLeft || self == .left || self == .bottomLeft
@@ -27,7 +27,7 @@ private enum EditHandle: CaseIterable {
         case .topRight, .bottomLeft: return .crosshair
         case .top, .bottom: return .resizeUpDown
         case .left, .right: return .resizeLeftRight
-        case .lineStart, .lineEnd: return .crosshair
+        case .lineStart, .lineEnd, .rotate: return .crosshair
         }
     }
 }
@@ -76,6 +76,7 @@ final class InlineCanvasView: NSView {
     var onAdd: ((Annotation) -> Void)?
     var onTextRequest: ((CGPoint) -> Void)?
     var onCancel: (() -> Void)?
+    var onTab: (() -> Void)?
     var onLineWidthChange: ((CGFloat) -> Void)?
     var onImageRectChange: (() -> Void)?
     var onSelectionChange: ((Int?) -> Void)?
@@ -321,7 +322,12 @@ final class InlineCanvasView: NSView {
                   annotations.indices.contains(currentIndex) else { return }
             let updated: Annotation
             if let handle = activeHandle {
-                updated = resized(current, handle: handle, to: imagePoint)
+                updated = resized(
+                    current,
+                    handle: handle,
+                    to: imagePoint,
+                    resetRotation: event.modifierFlags.contains(.shift)
+                )
             } else {
                 updated = current.translated(
                     byX: imagePoint.x - start.x,
@@ -384,6 +390,19 @@ final class InlineCanvasView: NSView {
         onAdd?(annotation)
     }
 
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 48,
+           !flags.contains(.command),
+           !flags.contains(.control),
+           !flags.contains(.option),
+           !flags.contains(.shift) {
+            onTab?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     override func cancelOperation(_ sender: Any?) {
         onCancel?()
     }
@@ -391,6 +410,19 @@ final class InlineCanvasView: NSView {
     // MARK: - 选中与二次编辑
 
     private func drawSelection(for annotation: Annotation) {
+        // 线/箭头没有可拉伸的矩形包围盒，只显示两个端点。
+        if annotation.tool == .line || annotation.tool == .arrow {
+            for (handle, point) in handlePoints(for: annotation) {
+                drawHandle(handle, at: point, active: handle == activeHandle)
+            }
+            return
+        }
+
+        if annotation.tool == .text {
+            drawTextSelection(for: annotation)
+            return
+        }
+
         let bounds = selectionViewRect(for: annotation)
         let path = NSBezierPath(rect: bounds)
         path.lineWidth = 1.5
@@ -405,12 +437,62 @@ final class InlineCanvasView: NSView {
         accent.stroke()
 
         for (handle, point) in handlePoints(for: annotation) {
-            drawHandle(at: point, active: handle == activeHandle)
+            drawHandle(handle, at: point, active: handle == activeHandle)
         }
     }
 
-    private func drawHandle(at point: CGPoint, active: Bool) {
+    private func drawTextSelection(for annotation: Annotation) {
+        let points = handlePoints(for: annotation)
+        let corners = points.compactMap { pair in
+            pair.0 == .rotate ? nil : pair.1
+        }
+        guard corners.count == 4 else { return }
+
+        let path = NSBezierPath()
+        path.move(to: corners[0])
+        for point in corners.dropFirst() { path.line(to: point) }
+        path.close()
+        path.lineWidth = 1.5
+        path.setLineDash([5, 3], count: 2, phase: 0)
+        NSColor.white.withAlphaComponent(0.9).setStroke()
+        path.stroke()
+
+        path.lineWidth = 1
+        path.setLineDash([4, 3], count: 2, phase: 0)
+        NSColor.systemBlue.setStroke()
+        path.stroke()
+
+        // 旋转手柄：上方小圆点，并用一条细线连到文字框顶边。
+        if let rotatePoint = points.first(where: { $0.0 == .rotate })?.1 {
+            let topMid = CGPoint(x: (corners[0].x + corners[1].x) / 2, y: (corners[0].y + corners[1].y) / 2)
+            let stem = NSBezierPath()
+            stem.move(to: topMid)
+            stem.line(to: rotatePoint)
+            stem.lineWidth = 1
+            NSColor.white.withAlphaComponent(0.7).setStroke()
+            stem.stroke()
+        }
+
+        for (handle, point) in points {
+            drawHandle(handle, at: point, active: handle == activeHandle)
+        }
+    }
+
+    private func drawHandle(_ handle: EditHandle, at point: CGPoint, active: Bool) {
         let rect = handleRect(at: point)
+        if handle == .rotate {
+            let circle = NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
+            (active ? NSColor.controlAccentColor : NSColor.white).setFill()
+            circle.fill()
+            NSColor.systemBlue.setStroke()
+            circle.lineWidth = 1.4
+            circle.stroke()
+            let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 3, dy: 3))
+            (active ? NSColor.white : NSColor.systemBlue).setFill()
+            dot.fill()
+            return
+        }
+
         let path = NSBezierPath(rect: rect)
         (active ? NSColor.controlAccentColor : NSColor.white).setFill()
         path.fill()
@@ -429,6 +511,25 @@ final class InlineCanvasView: NSView {
                 (.lineStart, viewPoint(forImagePoint: annotation.start)),
                 (.lineEnd, viewPoint(forImagePoint: annotation.end))
             ]
+        }
+
+        if annotation.tool == .text {
+            let rect = geometryBounds(for: annotation)
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let scale = imageRect.width / max(imageSize.width, 1)
+            let handleOffset = 18 / max(scale, 0.001)
+            let corners: [(EditHandle, CGPoint)] = [
+                (.topLeft, CGPoint(x: rect.minX, y: rect.maxY)),
+                (.topRight, CGPoint(x: rect.maxX, y: rect.maxY)),
+                (.bottomRight, CGPoint(x: rect.maxX, y: rect.minY)),
+                (.bottomLeft, CGPoint(x: rect.minX, y: rect.minY))
+            ]
+            var points = corners.map { pair -> (EditHandle, CGPoint) in
+                (pair.0, viewPoint(forImagePoint: rotatedPoint(pair.1, around: center, by: annotation.rotation)))
+            }
+            let rotateAnchor = CGPoint(x: center.x, y: rect.maxY + handleOffset)
+            points.append((.rotate, viewPoint(forImagePoint: rotatedPoint(rotateAnchor, around: center, by: annotation.rotation))))
+            return points
         }
 
         let rect = viewRect(forImageRect: geometryBounds(for: annotation))
@@ -534,7 +635,19 @@ final class InlineCanvasView: NSView {
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
-    private func resized(_ annotation: Annotation, handle: EditHandle, to point: CGPoint) -> Annotation {
+    private func resized(
+        _ annotation: Annotation,
+        handle: EditHandle,
+        to point: CGPoint,
+        resetRotation: Bool
+    ) -> Annotation {
+        if annotation.tool == .text {
+            if handle == .rotate {
+                return rotatedText(annotation, to: point)
+            }
+            return resizedText(annotation, handle: handle, to: point, resetRotation: resetRotation)
+        }
+
         if annotation.tool == .line || annotation.tool == .arrow {
             var copy = annotation
             if handle == .lineStart {
@@ -578,6 +691,89 @@ final class InlineCanvasView: NSView {
         }
     }
 
+    private func resizedText(
+        _ annotation: Annotation,
+        handle: EditHandle,
+        to point: CGPoint,
+        resetRotation: Bool
+    ) -> Annotation {
+        let signs: (x: CGFloat, y: CGFloat)
+        switch handle {
+        case .topLeft: signs = (-1, 1)
+        case .topRight: signs = (1, 1)
+        case .bottomRight: signs = (1, -1)
+        case .bottomLeft: signs = (-1, -1)
+        default: return annotation
+        }
+
+        // Shift + 四角的目标是把旋转文字摆正；保持字号和大小，避免摆正瞬间被拉成巨字。
+        if resetRotation, abs(annotation.rotation) > 0.001 {
+            var copy = annotation
+            copy.rotation = 0
+            return copy
+        }
+
+        let old = geometryBounds(for: annotation)
+        let center = CGPoint(x: old.midX, y: old.midY)
+        let oldRotation = annotation.rotation
+        let newRotation: CGFloat = resetRotation ? 0 : oldRotation
+        let oppositeLocal = CGPoint(
+            x: old.midX - signs.x * old.width / 2,
+            y: old.midY - signs.y * old.height / 2
+        )
+        let opposite = rotatedPoint(oppositeLocal, around: center, by: oldRotation)
+        let u = CGPoint(x: cos(newRotation), y: sin(newRotation))
+        let v = CGPoint(x: -sin(newRotation), y: cos(newRotation))
+        let dx = point.x - opposite.x
+        let dy = point.y - opposite.y
+        let width = max(8, abs(dx * u.x + dy * u.y))
+        let height = max(8, abs(dx * v.x + dy * v.y))
+        let newCenter = CGPoint(
+            x: opposite.x + u.x * signs.x * width / 2 + v.x * signs.y * height / 2,
+            y: opposite.y + u.y * signs.x * width / 2 + v.y * signs.y * height / 2
+        )
+
+        var copy = annotation
+        copy.rotation = newRotation
+        let fontSize = max(8, height / 1.3)
+        copy.fontSize = fontSize
+        copy.textScaleX = max(0.05, width / naturalTextWidth(annotation.text, fontSize: fontSize))
+        copy.start = CGPoint(
+            x: newCenter.x - width / 2,
+            y: newCenter.y - height / 2 + fontSize
+        )
+        copy.end = copy.start
+        return copy
+    }
+
+    private func rotatedText(_ annotation: Annotation, to point: CGPoint) -> Annotation {
+        let rect = geometryBounds(for: annotation)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let start = editStartPoint ?? point
+        let startAngle = atan2(start.y - center.y, start.x - center.x)
+        let currentAngle = atan2(point.y - center.y, point.x - center.x)
+        let angle = annotation.rotation + (currentAngle - startAngle)
+        var copy = annotation
+        copy.rotation = atan2(sin(angle), cos(angle))
+        return copy
+    }
+
+    private func naturalTextWidth(_ text: String, fontSize: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        return max(0.1, (text as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    private func rotatedPoint(_ point: CGPoint, around center: CGPoint, by angle: CGFloat) -> CGPoint {
+        let cosine = cos(angle)
+        let sine = sin(angle)
+        let dx = point.x - center.x
+        let dy = point.y - center.y
+        return CGPoint(
+            x: center.x + dx * cosine - dy * sine,
+            y: center.y + dx * sine + dy * cosine
+        )
+    }
+
     private func hitIndex(at point: CGPoint, tool: AnnotationTool) -> Int? {
         guard tool != .select else { return nil }
         for index in annotations.indices.reversed() where annotations[index].tool == tool {
@@ -600,7 +796,10 @@ final class InlineCanvasView: NSView {
             }
             return false
         case .text:
-            return geometryBounds(for: annotation).insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+            let rect = geometryBounds(for: annotation)
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let local = rotatedPoint(point, around: center, by: -annotation.rotation)
+            return rect.insetBy(dx: -tolerance, dy: -tolerance).contains(local)
         case .select:
             return false
         default:

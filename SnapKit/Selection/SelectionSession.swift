@@ -10,8 +10,12 @@ final class SelectionSession {
     var onCancel: (() -> Void)?
 
     private var windows: [SelectionOverlayWindow] = []
+    private var activeWindow: SelectionOverlayWindow?
     private var isFinished = false
     private var activationObserver: NSObjectProtocol?
+
+    /// 当前指针所在屏（诊断/测试用）。
+    var activeScreen: NSScreen? { activeWindow?.hostScreen }
 
     init(mode: SelectionMode) {
         self.mode = mode
@@ -37,15 +41,17 @@ final class SelectionSession {
             view.onCancel = { [weak self] in
                 self?.cancel()
             }
+            view.onActivate = { [weak self, weak window] in
+                guard let self, let window else { return }
+                self.activate(window)
+            }
             windows.append(window)
             window.orderFrontRegardless()
         }
 
         let mouse = NSEvent.mouseLocation
         if let active = windows.first(where: { $0.frame.contains(mouse) }) ?? windows.first {
-            active.makeKey()
-            active.makeFirstResponder(active.selectionView)
-            active.selectionView.refreshPointer()
+            activate(active)
         }
 
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -71,6 +77,18 @@ final class SelectionSession {
         }
         windows.forEach { $0.orderOut(nil) }
         windows.removeAll()
+        activeWindow = nil
+    }
+
+    private func activate(_ window: SelectionOverlayWindow) {
+        guard !isFinished, windows.contains(where: { $0 === window }) else { return }
+        activeWindow = window
+        for candidate in windows {
+            candidate.selectionView.isActiveScreen = candidate === window
+        }
+        window.makeKey()
+        window.makeFirstResponder(window.selectionView)
+        window.selectionView.refreshPointer()
     }
 
     private func cancelIfOtherAppActivated(_ note: Notification) {

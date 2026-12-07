@@ -8,6 +8,12 @@ final class SelectionView: NSView {
     var onRegion: ((CGRect) -> Void)?
     var onWindow: ((WindowHit) -> Void)?
     var onCancel: (() -> Void)?
+    var onActivate: (() -> Void)?
+
+    /// 当前是否是指针所在屏；多屏时只有这一块遮罩显示提示和取色 HUD。
+    var isActiveScreen = false {
+        didSet { if oldValue != isActiveScreen { needsDisplay = true } }
+    }
 
     private enum ColorFormat {
         case hex
@@ -38,6 +44,9 @@ final class SelectionView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    /// 非当前屏的第一次点击也要直接落到选区，而不是只用来激活窗口。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
@@ -54,7 +63,7 @@ final class SelectionView: NSView {
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         ))
@@ -72,13 +81,15 @@ final class SelectionView: NSView {
         let hole: CGRect?
         switch mode {
         case .region, .ocr:
-            if dragStart != nil {
+            if isActiveScreen, dragStart != nil {
                 hole = selectionRect
-            } else {
+            } else if isActiveScreen {
                 hole = hoverWindow.flatMap(highlightRect(for:))
+            } else {
+                hole = nil
             }
         case .window:
-            hole = hoverWindow.flatMap(highlightRect(for:))
+            hole = isActiveScreen ? hoverWindow.flatMap(highlightRect(for:)) : nil
         }
 
         // 不做全屏压暗；只给当前窗口/拖拽选区加一层浅灰。
@@ -88,30 +99,33 @@ final class SelectionView: NSView {
             path.fill()
         }
 
-        switch mode {
-        case .region, .ocr:
-            if let hole, dragStart != nil {
-                drawRegionChrome(hole, in: ctx)
-            } else if let hole, let hit = hoverWindow {
-                let hint = mode == .ocr
-                    ? "单击识别窗口 · 拖拽选择文字"
-                    : "单击截取窗口 · 拖拽自由选择"
-                drawWindowChrome(hole, hit: hit, hint: hint)
-            } else if mode == .ocr {
-                drawBottomHint("拖拽选择文字区域 · Esc 取消")
-            } else {
-                drawHint("拖拽选择区域 · 单击窗口直接截取 · Esc 取消")
-            }
-        case .window:
-            if let hole, let hit = hoverWindow {
-                drawWindowChrome(hole, hit: hit, hint: "单击选择窗口")
-            } else {
-                drawHint("点击选择窗口 · Esc 取消")
+        if isActiveScreen {
+            switch mode {
+            case .region, .ocr:
+                if let hole, dragStart != nil {
+                    drawRegionChrome(hole, in: ctx)
+                } else if let hole, let hit = hoverWindow {
+                    let hint = mode == .ocr
+                        ? "单击识别窗口 · 拖拽选择文字"
+                        : "单击截取窗口 · 拖拽自由选择"
+                    drawWindowChrome(hole, hit: hit, hint: hint)
+                } else if mode == .ocr {
+                    drawBottomHint("拖拽选择文字区域 · Esc 取消")
+                } else {
+                    drawHint("拖拽选择区域 · 单击窗口直接截取 · Esc 取消")
+                }
+            case .window:
+                if let hole, let hit = hoverWindow {
+                    drawWindowChrome(hole, hit: hit, hint: "单击选择窗口")
+                } else {
+                    drawHint("点击选择窗口 · Esc 取消")
+                }
             }
         }
 
         // 多屏时只在实际有指针的那块遮罩上画 HUD，避免其他屏边缘也冒出一个。
-        if let point = lastMousePoint,
+        if isActiveScreen,
+           let point = lastMousePoint,
            bounds.insetBy(dx: -1, dy: -1).contains(point) {
             drawColorHUD(at: point, sample: lastSample)
         }
@@ -135,12 +149,12 @@ final class SelectionView: NSView {
     }
 
     private func drawRegionChrome(_ rect: CGRect, in ctx: CGContext) {
-        // 双色描边：深色垫底 + 绿色主线，浅色/深色背景都看得清。
+        // 双色描边：深色垫底 + 蓝色主线，浅色/深色背景都看得清。
         ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.55).cgColor)
-        ctx.setLineWidth(4)
+        ctx.setLineWidth(3)
         ctx.stroke(rect)
-        ctx.setStrokeColor(NSColor.systemGreen.cgColor)
-        ctx.setLineWidth(1.5)
+        ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+        ctx.setLineWidth(1)
         ctx.stroke(rect)
 
         let handle: CGFloat = 7
@@ -150,7 +164,7 @@ final class SelectionView: NSView {
             CGPoint(x: rect.maxX, y: rect.midY), CGPoint(x: rect.minX, y: rect.maxY),
             CGPoint(x: rect.midX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)
         ]
-        ctx.setFillColor(NSColor.systemGreen.cgColor)
+        ctx.setFillColor(NSColor.systemBlue.cgColor)
         ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.55).cgColor)
         for p in points {
             let handleRect = CGRect(x: p.x - handle / 2, y: p.y - handle / 2, width: handle, height: handle)
@@ -165,13 +179,13 @@ final class SelectionView: NSView {
         drawPill("\(w) × \(h)", near: rect, onTop: true)
     }
 
-    private func drawWindowChrome(_ rect: CGRect, hit: WindowHit, hint: String) {
-        let border = NSBezierPath(rect: rect.insetBy(dx: -1.5, dy: -1.5))
+    private func drawWindowChrome(_ rect: CGRect, hit: WindowHit, hint: String?) {
+        let border = NSBezierPath(rect: rect.insetBy(dx: -1, dy: -1))
         NSColor.black.withAlphaComponent(0.55).setStroke()
-        border.lineWidth = 4
+        border.lineWidth = 3
         border.stroke()
-        NSColor.systemGreen.setStroke()
-        border.lineWidth = 1.5
+        NSColor.systemBlue.setStroke()
+        border.lineWidth = 1
         border.stroke()
 
         let scale = screenRef?.backingScaleFactor ?? 2
@@ -179,7 +193,9 @@ final class SelectionView: NSView {
         let h = Int((hit.frame.height * scale).rounded())
         let title = hit.displayName.isEmpty ? "\(w) × \(h)" : "\(hit.displayName) · \(w) × \(h)"
         drawPill(title, near: rect, onTop: true)
-        drawBottomHint(hint)
+        if let hint {
+            drawBottomHint(hint)
+        }
     }
 
     private func drawHint(_ text: String) {
@@ -378,6 +394,7 @@ final class SelectionView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        activateScreen()
         let point = convert(event.locationInWindow, from: nil)
         lastMousePoint = point
         lastSample = sample(at: point)
@@ -432,7 +449,21 @@ final class SelectionView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        activateScreen()
         updatePointer(at: NSEvent.mouseLocation)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        activateScreen()
+        updatePointer(at: NSEvent.mouseLocation)
+    }
+
+    /// 让当前屏的遮罩成为 key window；非 key 窗口的首次点击也由 acceptsFirstMouse 直接处理。
+    private func activateScreen() {
+        guard !isActiveScreen else { return }
+        onActivate?()
+        window?.makeKey()
+        window?.makeFirstResponder(self)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -492,6 +523,10 @@ final class SelectionView: NSView {
 
         lastMousePoint = point
         lastSample = sample(at: point)
+        if !isActiveScreen, bounds.insetBy(dx: -1, dy: -1).contains(point) {
+            activateScreen()
+            window.makeFirstResponder(self)
+        }
 
         if dragStart == nil {
             let hit = WindowHitTester.hit(at: globalPoint)

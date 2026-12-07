@@ -101,7 +101,7 @@ final class HotKeyRecorderView: NSView {
         validationError = nil
         guard let newCombo = KeyCombo.from(event: event) else {
             NSSound.beep()
-            validationError = "需要 ⌃ 或 ⌥"
+            validationError = "无法识别该按键"
             needsDisplay = true
             return
         }

@@ -5,6 +5,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onHotKeysChanged: (() -> Void)?
     var onRecordingChanged: ((Bool) -> Void)?
     var onInputPermissionAvailable: (() -> Void)?
+    var onFastCaptureChanged: (() -> Void)?
     var onClose: (() -> Void)?
 
     private let regionRecorder = HotKeyRecorderView(combo: Prefs.regionHotKey)
@@ -16,6 +17,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let permissionLabel = NSTextField(labelWithString: "")
     private let permissionButton = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let dockCheckbox = NSButton(checkboxWithTitle: "在 Dock 中显示图标", target: nil, action: nil)
+    private let fastCaptureCheckbox = NSButton(checkboxWithTitle: "快速截图：直接复制到剪贴板", target: nil, action: nil)
     private let cancelOnSwitchCheckbox = NSButton(checkboxWithTitle: "切换到其他应用时取消当前截图", target: nil, action: nil)
     private let regionStatus = NSTextField(labelWithString: "")
     private let windowStatus = NSTextField(labelWithString: "")
@@ -29,7 +31,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 740),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 800),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -78,7 +80,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         conflictHint.isHidden = true
         root.addArrangedSubview(conflictHint)
 
-        let hint = NSTextField(labelWithString: "点击按键框重录，需含 ⌃ 或 ⌥；按下无 SnapKit 遮罩说明被其他软件占用。")
+        let hint = NSTextField(labelWithString: "点击按键框重录，可自由组合修饰键，也可用单键；按下无 SnapKit 遮罩说明被其他软件占用。")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
         root.addArrangedSubview(hint)
@@ -131,6 +133,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         root.addArrangedSubview(separator())
 
         root.addArrangedSubview(sectionTitle("行为"))
+        fastCaptureCheckbox.font = .systemFont(ofSize: 12)
+        fastCaptureCheckbox.target = self
+        fastCaptureCheckbox.action = #selector(toggleFastCapture)
+        root.addArrangedSubview(fastCaptureCheckbox)
+
+        let fastCaptureHint = NSTextField(labelWithString: "开启后截图不再停在桌面浮层，选区/窗口/全屏完成后直接复制到剪贴板。")
+        fastCaptureHint.font = .systemFont(ofSize: 11)
+        fastCaptureHint.textColor = .secondaryLabelColor
+        root.addArrangedSubview(fastCaptureHint)
+
         cancelOnSwitchCheckbox.font = .systemFont(ofSize: 12)
         cancelOnSwitchCheckbox.target = self
         cancelOnSwitchCheckbox.action = #selector(toggleCancelOnSwitch)
@@ -174,7 +186,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         spacer.setContentHuggingPriority(.defaultLow, for: .vertical)
         root.addArrangedSubview(spacer)
 
-        let footer = NSTextField(labelWithString: "SnapKit 0.1.0 · 原生 Swift + ScreenCaptureKit · 无遥测")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        let footer = NSTextField(labelWithString: "SnapKit \(version) · 原生 Swift + ScreenCaptureKit · 无遥测")
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .tertiaryLabelColor
         root.addArrangedSubview(footer)
@@ -278,6 +291,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         permissionLabel.stringValue = ScreenPermission.isGranted ? "已授权" : "未授权"
         permissionLabel.textColor = ScreenPermission.isGranted ? .systemGreen : .systemOrange
         dockCheckbox.state = Prefs.showDockIcon ? .on : .off
+        fastCaptureCheckbox.state = Prefs.fastCapture ? .on : .off
         cancelOnSwitchCheckbox.state = Prefs.cancelOnAppSwitch ? .on : .off
 
         let inputGranted = InputPermission.isGranted
@@ -399,8 +413,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         NSApp.setActivationPolicy(show ? .regular : .accessory)
     }
 
+    @objc private func toggleFastCapture() {
+        Prefs.fastCapture = fastCaptureCheckbox.state == .on
+        onFastCaptureChanged?()
+    }
+
     @objc private func toggleCancelOnSwitch() {
         Prefs.cancelOnAppSwitch = cancelOnSwitchCheckbox.state == .on
+    }
+
+    /// 菜单栏切换后同步设置窗口里的勾选状态。
+    func updateFastCapture(_ enabled: Bool) {
+        fastCaptureCheckbox.state = enabled ? .on : .off
     }
 
     @objc private func openPermissionSettings() {

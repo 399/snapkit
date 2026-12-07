@@ -149,12 +149,29 @@ enum AnnotationRenderer {
             blur: 3,
             color: NSColor.black.withAlphaComponent(0.55).cgColor
         )
+        let rect = textRect(for: annotation, scale: scale)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.rotate(by: annotation.rotation)
+        ctx.translateBy(x: -center.x, y: -center.y)
         ctx.translateBy(x: annotation.start.x, y: annotation.start.y)
         if abs(annotation.textScaleX - 1) > 0.001 {
             ctx.scaleBy(x: max(0.01, annotation.textScaleX), y: 1)
         }
         CTLineDraw(line, ctx)
         ctx.restoreGState()
+    }
+
+    /// 文字未旋转时的包围盒（图像坐标）；画布和导出共用同一套尺寸规则。
+    static func textRect(for annotation: Annotation, scale: CGFloat) -> CGRect {
+        let font = NSFont.systemFont(ofSize: annotation.fontSize * scale, weight: .semibold)
+        let width = (annotation.text as NSString).size(withAttributes: [.font: font]).width
+        return CGRect(
+            x: annotation.start.x,
+            y: annotation.start.y - annotation.fontSize * scale,
+            width: max(4, width * max(annotation.textScaleX, 0.01)),
+            height: annotation.fontSize * 1.3 * scale
+        )
     }
 
     private static func drawMosaic(

@@ -5,6 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private let coordinator = CaptureCoordinator()
     private var settingsController: SettingsWindowController?
+    private var fastCaptureItem: NSMenuItem?
     private var isRecordingHotKey = false
     private var hotKeyStates: [HotKeySlot: HotKeyState] = [:]
     private var lastHotKeyFire: [HotKeySlot: Date] = [:]
@@ -114,6 +115,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(menuItem("全屏截图", #selector(menuCaptureFullScreen)))
         menu.addItem(menuItem("文字识别 OCR", #selector(menuCaptureOCR)))
         menu.addItem(menuItem("钉住剪贴板", #selector(menuPinClipboard)))
+        let fastItem = menuItem("快速截图（直接复制）", #selector(toggleFastCapture))
+        fastItem.state = Prefs.fastCapture ? .on : .off
+        menu.addItem(fastItem)
+        fastCaptureItem = fastItem
         menu.addItem(.separator())
         menu.addItem(menuItem("设置…", #selector(openSettings)))
         menu.addItem(menuItem("打开屏幕录制设置", #selector(openPermissionSettings)))
@@ -138,13 +143,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuPinClipboard() { coordinator.pinClipboard() }
     @objc private func openPermissionSettings() { ScreenPermission.openSystemSettings() }
 
+    @objc private func toggleFastCapture(_ sender: NSMenuItem) {
+        Prefs.fastCapture.toggle()
+        syncFastCaptureMenu()
+        settingsController?.updateFastCapture(Prefs.fastCapture)
+    }
+
+    private func syncFastCaptureMenu() {
+        fastCaptureItem?.state = Prefs.fastCapture ? .on : .off
+    }
+
     @objc private func quit() {
         NSApp.terminate(nil)
     }
 
     @objc private func showAbout() {
         let alert = NSAlert()
-        alert.messageText = "SnapKit 0.1.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        alert.messageText = "SnapKit \(version)"
         alert.informativeText = "原生 macOS 截图与标注工具。\nScreenCaptureKit + AppKit，无第三方依赖。"
         alert.addButton(withTitle: "好")
         NSApp.activate(ignoringOtherApps: true)
@@ -176,6 +192,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             controller.onInputPermissionAvailable = { [weak self] in
                 self?.startConflictMonitorIfNeeded()
+            }
+            controller.onFastCaptureChanged = { [weak self] in
+                self?.syncFastCaptureMenu()
             }
             controller.onClose = { [weak self] in
                 self?.settingsController = nil

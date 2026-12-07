@@ -58,7 +58,7 @@ final class CaptureCoordinator {
         Task { @MainActor in
             do {
                 let image = try await ScreenCapturer.captureScreen(screen)
-                editors.show(image: image, screen: screen, captureRect: screen.frame)
+                self.deliverCapture(image, screen: screen, captureRect: screen.frame)
             } catch {
                 present(error)
             }
@@ -180,7 +180,7 @@ final class CaptureCoordinator {
                 present(CaptureError.imageUnavailable)
                 return
             }
-            editors.show(image: cropped, screen: screen, captureRect: rect)
+            deliverCapture(cropped, screen: screen, captureRect: rect)
             return
         }
 
@@ -192,7 +192,7 @@ final class CaptureCoordinator {
             guard let cropped = ScreenCapturer.crop(full, selection: rect, screenFrame: screen.frame) else {
                 throw CaptureError.imageUnavailable
             }
-            editors.show(image: cropped, screen: screen, captureRect: rect)
+            deliverCapture(cropped, screen: screen, captureRect: rect)
         } catch {
             present(error)
         }
@@ -203,10 +203,22 @@ final class CaptureCoordinator {
 
         do {
             let image = try await ScreenCapturer.captureWindow(id: hit.windowID, scale: screen.backingScaleFactor)
-            editors.show(image: image, screen: screen, captureRect: hit.frame)
+            deliverCapture(image, screen: screen, captureRect: hit.frame)
         } catch {
             present(error)
         }
+    }
+
+    /// 当前编辑浮层数量；供诊断/测试使用。
+    var editorCount: Int { editors.count }
+
+    /// 快速截图开启时跳过桌面浮层，直接把截图写入剪贴板。
+    func deliverCapture(_ image: CGImage, screen: NSScreen, captureRect: CGRect) {
+        if Prefs.fastCapture {
+            ImageExporter.copyToPasteboard(image)
+            return
+        }
+        editors.show(image: image, screen: screen, captureRect: captureRect)
     }
 
     // MARK: - 权限与错误

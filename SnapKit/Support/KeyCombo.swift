@@ -7,7 +7,8 @@ struct KeyCombo: Codable, Equatable {
     var modifiers: UInt32
     var display: String
 
-    var isValid: Bool { modifiers != 0 && !display.isEmpty }
+    /// 不限制修饰键组合；单个 F 键、⇧/⌘/⌃/⌥ 组合或带修饰键的字母键都可注册。
+    var isValid: Bool { !display.isEmpty }
 
     /// 从录制到的按键事件生成。
     static func from(event: NSEvent) -> KeyCombo? {
@@ -17,8 +18,6 @@ struct KeyCombo: Codable, Equatable {
         if flags.contains(.option) { carbon |= UInt32(optionKey) }
         if flags.contains(.shift) { carbon |= UInt32(shiftKey) }
         if flags.contains(.command) { carbon |= UInt32(cmdKey) }
-        // 全局热键必须带 ⌃ 或 ⌥，避免误占 ⌘C / ⌘V / ⌘Q 这类应用内快捷键。
-        guard carbon & UInt32(controlKey | optionKey) != 0 else { return nil }
 
         let keyCode = UInt32(event.keyCode)
         guard let keyName = keyName(for: keyCode, event: event) else { return nil }

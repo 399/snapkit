@@ -12,6 +12,7 @@ enum Prefs {
         static let ocr = "hotkey.ocr"
         static let pin = "hotkey.pin"
         static let copyAfterCapture = "behavior.copyAfterCapture"
+        static let fastCapture = "behavior.fastCapture"
         static let saveDirectory = "behavior.saveDirectory"
         static let didOnboard = "app.didOnboard"
         static let showDockIcon = "app.showDockIcon"
@@ -76,6 +77,12 @@ enum Prefs {
     static var copyAfterCapture: Bool {
         get { defaults.object(forKey: Key.copyAfterCapture) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.copyAfterCapture) }
+    }
+
+    /// 快速截图：跳过桌面编辑浮层，截图完成后直接写入剪贴板。
+    static var fastCapture: Bool {
+        get { defaults.object(forKey: Key.fastCapture) as? Bool ?? false }
+        set { defaults.set(newValue, forKey: Key.fastCapture) }
     }
 
     static var saveDirectory: URL? {

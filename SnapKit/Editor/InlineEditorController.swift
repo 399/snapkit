@@ -98,6 +98,7 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         canvas.onAdd = { [weak self] annotation in self?.add(annotation) }
         canvas.onTextRequest = { [weak self] point in self?.beginText(at: point) }
         canvas.onCancel = { [weak self] in self?.handleEscape() }
+        canvas.onTab = { [weak self] in self?.toggleLineArrow() }
         canvas.onLineWidthChange = { [weak self] width in
             self?.widthSlider?.doubleValue = width
         }
@@ -443,6 +444,8 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         pushUndoSnapshot()
         annotations.append(annotation)
         canvas.annotations = annotations
+        // 画完立即选中刚提交的图形，直接进入可拖拽/改色的二次编辑状态。
+        canvas.selectedIndex = annotations.count - 1
     }
 
     private func deleteSelectedAnnotation() {
@@ -700,9 +703,19 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
             return true
         }
 
-        // 正在输入文字时，把按键留给文本编辑器。
+        // 正在输入文字时，把按键留给文本编辑器（包括 Tab 切换焦点）。
         if let responder = window?.firstResponder, responder is NSTextView {
             return false
+        }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 48,
+           !flags.contains(.command),
+           !flags.contains(.control),
+           !flags.contains(.option),
+           !flags.contains(.shift) {
+            toggleLineArrow()
+            return true
         }
 
         if event.keyCode == 36 || event.keyCode == 76 {
@@ -718,7 +731,6 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
             return false
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.control), flags.contains(.shift) {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c":
@@ -747,6 +759,29 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         default:
             return false
         }
+    }
+
+    /// Tab 在当前工具和选中的线/箭头之间切换直线与箭头。
+    private func toggleLineArrow() {
+        let selected = canvas.selectedIndex.flatMap { annotations.indices.contains($0) ? $0 : nil }
+
+        if let selected, annotations[selected].tool == .line || annotations[selected].tool == .arrow {
+            pushUndoSnapshot()
+            let next: AnnotationTool = annotations[selected].tool == .line ? .arrow : .line
+            annotations[selected].tool = next
+            canvas.annotations = annotations
+            canvas.tool = next
+            updateToolButtons()
+            return
+        }
+
+        if canvas.tool == .line || canvas.tool == .arrow {
+            canvas.tool = canvas.tool == .line ? .arrow : .line
+            updateToolButtons()
+            return
+        }
+
+        NSSound.beep()
     }
 
     override func close() {

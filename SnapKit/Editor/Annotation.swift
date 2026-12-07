@@ -52,6 +52,8 @@ struct Annotation {
     var fontSize: CGFloat = 28
     /// 文字横向拉伸比例；1 表示按字体自然宽度显示。
     var textScaleX: CGFloat = 1
+    /// 文字旋转弧度（顺时针为正）；其他图形暂不使用。
+    var rotation: CGFloat = 0
 
     var rect: CGRect {
         CGRect(

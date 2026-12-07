@@ -10,6 +10,9 @@ enum SnapshotTool {
         CommandLine.arguments.contains("--snapshot-annotation") ||
         CommandLine.arguments.contains("--annotation-test") ||
         CommandLine.arguments.contains("--pin-window-test") ||
+        CommandLine.arguments.contains("--fast-capture-test") ||
+        CommandLine.arguments.contains("--selection-screen-test") ||
+        CommandLine.arguments.contains("--pin-clipboard-test") ||
         CommandLine.arguments.contains("--snapshot-zoom")
     }
 
@@ -28,6 +31,18 @@ enum SnapshotTool {
         }
         if CommandLine.arguments.contains("--pin-window-test") {
             pinWindowTest()
+            return
+        }
+        if CommandLine.arguments.contains("--fast-capture-test") {
+            fastCaptureTest()
+            return
+        }
+        if CommandLine.arguments.contains("--selection-screen-test") {
+            selectionScreenTest()
+            return
+        }
+        if CommandLine.arguments.contains("--pin-clipboard-test") {
+            clipboardPinTest()
             return
         }
         if CommandLine.arguments.contains("--snapshot-zoom") {
@@ -192,7 +207,7 @@ enum SnapshotTool {
         ok = ok && arrowCanvas.annotations[0].end.x == 300
         arrowWindow.close()
 
-        // 文字也有 8 个控制点，横向拉伸走 textScaleX。
+        // 文字四角缩放字号，上方圆点旋转，Shift + 四角恢复水平。
         let (textWindow, textCanvas) = makeCanvas()
         var text = Annotation(
             tool: .text,
@@ -207,15 +222,61 @@ enum SnapshotTool {
         let textBody = textCanvas.viewPoint(forImagePoint: CGPoint(x: 150, y: 170))
         if let down = mouse(.leftMouseDown, textBody, [], textWindow) { textCanvas.mouseDown(with: down) }
         if let up = mouse(.leftMouseUp, textBody, [], textWindow) { textCanvas.mouseUp(with: up) }
-        // 从实际右边缘开始，避免依赖字体测量误差。
-        let textFont = NSFont.systemFont(ofSize: 28, weight: .semibold)
-        let textWidth = (text.text as NSString).size(withAttributes: [.font: textFont]).width
-        let actualRight = textCanvas.viewPoint(forImagePoint: CGPoint(x: 120 + textWidth, y: 170))
-        if let down = mouse(.leftMouseDown, actualRight, [], textWindow) { textCanvas.mouseDown(with: down) }
-        if let drag = mouse(.leftMouseDragged, CGPoint(x: actualRight.x + 50, y: actualRight.y), [], textWindow) { textCanvas.mouseDragged(with: drag) }
-        if let up = mouse(.leftMouseUp, CGPoint(x: actualRight.x + 50, y: actualRight.y), [], textWindow) { textCanvas.mouseUp(with: up) }
-        print("step1d textSelected=\(String(describing: textCanvas.selectedIndex)) scaleX=\(textCanvas.annotations[0].textScaleX)")
-        ok = ok && textCanvas.annotations[0].textScaleX > 1
+
+        func textGeometry(_ annotation: Annotation) -> CGRect {
+            let font = NSFont.systemFont(ofSize: annotation.fontSize, weight: .semibold)
+            let width = (annotation.text as NSString).size(withAttributes: [.font: font]).width
+            return CGRect(
+                x: annotation.start.x,
+                y: annotation.start.y - annotation.fontSize,
+                width: width * annotation.textScaleX,
+                height: annotation.fontSize * 1.3
+            )
+        }
+        func rotate(_ point: CGPoint, around center: CGPoint, by angle: CGFloat) -> CGPoint {
+            let c = cos(angle), s = sin(angle)
+            let dx = point.x - center.x, dy = point.y - center.y
+            return CGPoint(x: center.x + dx * c - dy * s, y: center.y + dx * s + dy * c)
+        }
+
+        var geometry = textGeometry(textCanvas.annotations[0])
+        let topRight = textCanvas.viewPoint(forImagePoint: CGPoint(x: geometry.maxX, y: geometry.maxY))
+        if let down = mouse(.leftMouseDown, topRight, [], textWindow) { textCanvas.mouseDown(with: down) }
+        if let drag = mouse(.leftMouseDragged, CGPoint(x: topRight.x + 50, y: topRight.y + 10), [], textWindow) { textCanvas.mouseDragged(with: drag) }
+        if let up = mouse(.leftMouseUp, CGPoint(x: topRight.x + 50, y: topRight.y + 10), [], textWindow) { textCanvas.mouseUp(with: up) }
+        let scaled = textCanvas.annotations[0]
+        print("step1d textSelected=\(String(describing: textCanvas.selectedIndex)) scaleX=\(scaled.textScaleX) fontSize=\(scaled.fontSize)")
+        ok = ok && scaled.textScaleX > 1 && scaled.fontSize > 28
+
+        geometry = textGeometry(scaled)
+        let textCenter = CGPoint(x: geometry.midX, y: geometry.midY)
+        let scale = textCanvas.imageRect.width / CGFloat(textCanvas.sourceImage.width)
+        let rotateAnchor = CGPoint(x: textCenter.x, y: geometry.maxY + 18 / max(scale, 0.001))
+        let rotateView = textCanvas.viewPoint(forImagePoint: rotateAnchor)
+        if let down = mouse(.leftMouseDown, rotateView, [], textWindow) { textCanvas.mouseDown(with: down) }
+        let rotateTarget = textCanvas.viewPoint(forImagePoint: CGPoint(x: textCenter.x + geometry.width / 2, y: textCenter.y))
+        if let drag = mouse(.leftMouseDragged, rotateTarget, [], textWindow) { textCanvas.mouseDragged(with: drag) }
+        if let up = mouse(.leftMouseUp, rotateTarget, [], textWindow) { textCanvas.mouseUp(with: up) }
+        let rotated = textCanvas.annotations[0]
+        print("step1e rotation=\(rotated.rotation)")
+        ok = ok && abs(rotated.rotation) > 0.2
+
+        geometry = textGeometry(rotated)
+        let rotatedCenter = CGPoint(x: geometry.midX, y: geometry.midY)
+        let rotatedTopRight = rotate(
+            CGPoint(x: geometry.maxX, y: geometry.maxY),
+            around: rotatedCenter,
+            by: rotated.rotation
+        )
+        let rotatedTopRightView = textCanvas.viewPoint(forImagePoint: rotatedTopRight)
+        if let down = mouse(.leftMouseDown, rotatedTopRightView, [.shift], textWindow) { textCanvas.mouseDown(with: down) }
+        let resetTarget = CGPoint(x: rotatedTopRightView.x + 20, y: rotatedTopRightView.y - 12)
+        if let drag = mouse(.leftMouseDragged, resetTarget, [.shift], textWindow) { textCanvas.mouseDragged(with: drag) }
+        if let up = mouse(.leftMouseUp, resetTarget, [.shift], textWindow) { textCanvas.mouseUp(with: up) }
+        let reset = textCanvas.annotations[0]
+        print("step1f rotation=\(reset.rotation) fontSize=\(reset.fontSize)")
+        ok = ok && abs(reset.rotation) < 0.001
+        ok = ok && abs(reset.fontSize - rotated.fontSize) < 0.001
         textWindow.close()
 
         // Ctrl 拖拽生成副本，原形状保留。
@@ -257,7 +318,7 @@ enum SnapshotTool {
                 if let drag = mouse(.leftMouseDragged, p2, [], controller.window!) { canvas.mouseDragged(with: drag) }
                 if let up = mouse(.leftMouseUp, p2, [], controller.window!) { canvas.mouseUp(with: up) }
                 print("step3 count=\(canvas.annotations.count) selected=\(String(describing: canvas.selectedIndex))")
-                ok = ok && canvas.annotations.count == 1
+                ok = ok && canvas.annotations.count == 1 && canvas.selectedIndex == 0
 
                 let center = canvas.viewPoint(forImagePoint: CGPoint(x: 180, y: 150))
                 if let down = mouse(.leftMouseDown, center, [], controller.window!) { canvas.mouseDown(with: down) }
@@ -295,6 +356,21 @@ enum SnapshotTool {
                 }
                 print("step6 count=\(canvas.annotations.count) selected=\(String(describing: canvas.selectedIndex))")
                 ok = ok && canvas.annotations.count == 1
+
+                // Tab 在箭头/直线之间切换，并同步选中图形与当前工具。
+                canvas.tool = .arrow
+                let a1 = canvas.viewPoint(forImagePoint: CGPoint(x: 80, y: 80))
+                let a2 = canvas.viewPoint(forImagePoint: CGPoint(x: 220, y: 160))
+                if let down = mouse(.leftMouseDown, a1, [], controller.window!) { canvas.mouseDown(with: down) }
+                if let drag = mouse(.leftMouseDragged, a2, [], controller.window!) { canvas.mouseDragged(with: drag) }
+                if let up = mouse(.leftMouseUp, a2, [], controller.window!) { canvas.mouseUp(with: up) }
+                let arrowIndex = canvas.annotations.count - 1
+                ok = ok && canvas.selectedIndex == arrowIndex
+                if let tab = key(48, "\t", []) { canvas.keyDown(with: tab) }
+                print("step7 tool=\(canvas.tool.rawValue) annotation=\(canvas.annotations[arrowIndex].tool.rawValue)")
+                ok = ok && canvas.tool == .line && canvas.annotations[arrowIndex].tool == .line
+                if let tab = key(48, "\t", []) { _ = editorWindow.keyHandler?(tab) }
+                ok = ok && canvas.tool == .arrow && canvas.annotations[arrowIndex].tool == .arrow
             } else {
                 ok = false
             }
@@ -327,6 +403,82 @@ enum SnapshotTool {
             _ = coordinator
             NSApp.terminate(nil)
         }
+    }
+
+    private static func clipboardPinTest() {
+        let image = demoImage()
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        ImageExporter.copyToPasteboard(image)
+        let decoded = ClipboardPin.imageFromPasteboard()
+        let imageOK = decoded?.width == image.width && decoded?.height == image.height
+
+        pasteboard.clearContents()
+        pasteboard.setString("SnapKit 贴图文字\n第二行", forType: .string)
+        let textImage = ClipboardPin.imageFromPasteboard()
+        let textOK = textImage != nil && textImage!.width >= 160 && textImage!.height >= 48
+        pasteboard.clearContents()
+
+        let ok = imageOK && textOK
+        print("CLIPBOARD PIN TEST: \(ok ? "OK" : "FAIL") image=\(imageOK) text=\(textOK) textSize=\(textImage.map { "\($0.width)x\($0.height)" } ?? "nil")")
+        exit(ok ? 0 : 1)
+    }
+
+    private static func selectionScreenTest() {
+        let screens = NSScreen.screens
+        guard screens.count >= 2 else {
+            print("SELECTION SCREEN TEST: SKIP screens=\(screens.count)")
+            exit(0)
+        }
+        let mouse = NSEvent.mouseLocation
+        let expected = screens.first(where: { $0.frame.contains(mouse) }) ?? screens[0]
+        let session = SelectionSession(mode: .region)
+        session.begin()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            let overlays = NSApp.windows.compactMap { $0 as? SelectionOverlayWindow }
+            let active = overlays.filter { $0.selectionView.isActiveScreen }
+            let acceptsFirstClick = overlays.allSatisfy {
+                $0.selectionView.acceptsFirstMouse(for: nil)
+            }
+            let ok = overlays.count == screens.count
+                && active.count == 1
+                && session.activeScreen === expected
+                && acceptsFirstClick
+            let activeFrame = active.first.map { "\($0.hostScreen.frame)" } ?? "nil"
+            for (index, overlay) in overlays.enumerated() {
+                snapshot(overlay, to: "/tmp/snapkit-dual-\(index).png")
+            }
+            print("SELECTION SCREEN TEST: \(ok ? "OK" : "FAIL") overlays=\(overlays.count) active=\(active.count) activeFrame=\(activeFrame) expected=\(expected.frame) firstClick=\(acceptsFirstClick)")
+            session.close()
+            exit(ok ? 0 : 1)
+        }
+    }
+
+    private static func fastCaptureTest() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            print("FAST CAPTURE TEST: FAIL no screen")
+            exit(1)
+        }
+        let image = demoImage()
+        let rect = CGRect(
+            x: screen.frame.midX - CGFloat(image.width) / 2,
+            y: screen.frame.midY - CGFloat(image.height) / 2,
+            width: CGFloat(image.width),
+            height: CGFloat(image.height)
+        )
+        let old = Prefs.fastCapture
+
+        let coordinator = CaptureCoordinator()
+        NSPasteboard.general.clearContents()
+        Prefs.fastCapture = true
+        coordinator.deliverCapture(image, screen: screen, captureRect: rect)
+
+        let png = NSPasteboard.general.data(forType: .png)
+        let ok = png != nil && coordinator.editorCount == 0
+        Prefs.fastCapture = old
+        print("FAST CAPTURE TEST: \(ok ? "OK" : "FAIL") clipboard=\(png?.count ?? 0) editors=\(coordinator.editorCount) restored=\(old)")
+        exit(ok ? 0 : 1)
     }
 
     private static func snapshotZoomStatus() {
@@ -403,7 +555,15 @@ enum SnapshotTool {
             canvas.selectedIndex = 2
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 snapshot(window, to: "/tmp/snapkit-arrow-selection.png")
-                NSApp.terminate(nil)
+                var rotated = canvas.annotations
+                rotated[1].rotation = -.pi / 7
+                canvas.annotations = rotated
+                canvas.tool = .text
+                canvas.selectedIndex = 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    snapshot(window, to: "/tmp/snapkit-text-selection.png")
+                    NSApp.terminate(nil)
+                }
             }
         }
     }
@@ -480,6 +640,7 @@ enum SnapshotTool {
         )
         let view = SelectionView(frame: NSRect(origin: .zero, size: size), mode: .region)
         view.backgroundImage = selectionDemoImage(size: size)
+        view.isActiveScreen = true
         window.contentView = view
         window.orderFrontRegardless()
 
