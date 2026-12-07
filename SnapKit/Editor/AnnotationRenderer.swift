@@ -133,10 +133,12 @@ enum AnnotationRenderer {
         scale: CGFloat
     ) {
         guard !annotation.text.isEmpty else { return }
-        let font = NSFont.systemFont(ofSize: annotation.fontSize * scale, weight: .semibold)
+        let font = NSFont.systemFont(ofSize: max(1, annotation.fontSize * scale), weight: .semibold)
+        // 有底色时文字反白，否则使用当前颜色填充。
+        let fillColor = annotation.textBackgroundFill ? NSColor.white : color
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): fillColor.cgColor
         ]
         let line = CTLineCreateWithAttributedString(
             NSAttributedString(string: annotation.text, attributes: attributes)
@@ -144,34 +146,79 @@ enum AnnotationRenderer {
 
         ctx.saveGState()
         ctx.textMatrix = .identity
-        ctx.setShadow(
-            offset: CGSize(width: 0, height: -1),
-            blur: 3,
-            color: NSColor.black.withAlphaComponent(0.55).cgColor
-        )
         let rect = textRect(for: annotation, scale: scale)
         let center = CGPoint(x: rect.midX, y: rect.midY)
         ctx.translateBy(x: center.x, y: center.y)
         ctx.rotate(by: annotation.rotation)
         ctx.translateBy(x: -center.x, y: -center.y)
-        ctx.translateBy(x: annotation.start.x, y: annotation.start.y)
-        if abs(annotation.textScaleX - 1) > 0.001 {
-            ctx.scaleBy(x: max(0.01, annotation.textScaleX), y: 1)
+
+        if annotation.textBackgroundFill {
+            let radius = min(rect.height * 0.28, 10 * scale)
+            ctx.addPath(CGPath(
+                roundedRect: rect,
+                cornerWidth: radius,
+                cornerHeight: radius,
+                transform: nil
+            ))
+            ctx.setFillColor(color.cgColor)
+            ctx.fillPath()
+        } else if annotation.textOutlineRatio <= 0.001 {
+            // 无描边时保留轻微阴影，贴合桌面/浅色截图。
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -1),
+                blur: 3,
+                color: NSColor.black.withAlphaComponent(0.55).cgColor
+            )
         }
+
+        ctx.translateBy(x: annotation.start.x, y: annotation.start.y)
+
+        // 先描边再填充：描边在字形外沿展开，填充盖住内部，得到参考图的空心黑边效果。
+        if annotation.textOutlineRatio > 0.001 && !annotation.textBackgroundFill {
+            ctx.setLineJoin(.round)
+            ctx.setLineWidth(max(1, font.pointSize * annotation.textOutlineRatio * 2))
+            ctx.setStrokeColor(NSColor.black.cgColor)
+            ctx.setTextDrawingMode(.stroke)
+            // CTLineDraw 会推进文本位置；描边和填充必须每次都从同一个基线开始。
+            ctx.textPosition = .zero
+            CTLineDraw(line, ctx)
+        }
+
+        ctx.setTextDrawingMode(.fill)
+        ctx.textPosition = .zero
         CTLineDraw(line, ctx)
         ctx.restoreGState()
     }
 
     /// 文字未旋转时的包围盒（图像坐标）；画布和导出共用同一套尺寸规则。
+    /// 宽度始终由文字本身决定，不带横向拉伸；描边/底色只增加等量的外扩留白。
     static func textRect(for annotation: Annotation, scale: CGFloat) -> CGRect {
-        let font = NSFont.systemFont(ofSize: annotation.fontSize * scale, weight: .semibold)
+        let font = NSFont.systemFont(ofSize: max(1, annotation.fontSize * scale), weight: .semibold)
         let width = (annotation.text as NSString).size(withAttributes: [.font: font]).width
+        let padding = textExtraPadding(for: annotation, fontPointSize: font.pointSize)
+        // 用字体真实的 ascent/descent 包住字形，避免字母顶部超出底色框。
+        let ascent = font.ascender
+        let descent = max(0, -font.descender)
+        let leading = max(0, font.leading)
+        let contentHeight = ascent + descent + leading
         return CGRect(
-            x: annotation.start.x,
-            y: annotation.start.y - annotation.fontSize * scale,
-            width: max(4, width * max(annotation.textScaleX, 0.01)),
-            height: annotation.fontSize * 1.3 * scale
+            x: annotation.start.x - padding,
+            y: annotation.start.y - descent - padding,
+            width: max(4, width) + padding * 2,
+            height: contentHeight + padding * 2
         )
+    }
+
+    /// 描边或底色需要的外扩距离（图像像素），用于文字包围盒和选中框。
+    static func textExtraPadding(
+        for annotation: Annotation,
+        fontPointSize: CGFloat
+    ) -> CGFloat {
+        if annotation.textBackgroundFill {
+            return fontPointSize * 0.22
+        }
+        guard annotation.textOutlineRatio > 0.001 else { return 0 }
+        return fontPointSize * annotation.textOutlineRatio
     }
 
     private static func drawMosaic(

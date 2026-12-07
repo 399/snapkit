@@ -22,6 +22,13 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
     private var colorButtons: [NSButton] = []
     private var selectedColorIndex = 0
 
+    private let textStyleTitles = ["常规：阴影", "描边：细描边", "填充：底色"]
+    private let textStyleValues: [(outline: CGFloat, background: Bool)] = [
+        (0, false), (0.05, false), (0, true)
+    ]
+    private var textStylePopup: NSPopUpButton?
+    private var fontSizeField: NSTextField?
+
     private var annotations: [Annotation] = []
     private var annotationClipboard: Annotation?
     private var undoStack: [[Annotation]] = []
@@ -34,13 +41,15 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
     private var mouseMonitor: Any?
     private var keyMonitor: Any?
     private var rightClickMonitor: Any?
-    private var activationObserver: NSObjectProtocol?
+    private var passthroughTimer: Timer?
     private var isRecognizing = false
     private var statusToken = UUID()
 
     private var textField: NSTextField?
     private var textFieldPoint: CGPoint?
+    private var editingTextIndex: Int?
     private var isCommittingText = false
+    private var isApplyingFontSize = false
 
     init(image: CGImage, screen: NSScreen, captureRect: CGRect) {
         self.image = image
@@ -69,6 +78,7 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         }
 
         self.canvas = InlineCanvasView(image: image, imageRect: imageRect)
+        self.canvas.textFontSize = max(20, (CGFloat(image.height) * 0.024).rounded())
 
         let window = InlineEditorWindow(
             contentRect: screenFrame,
@@ -85,6 +95,7 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         window.level = .screenSaver
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
         window.acceptsMouseMovedEvents = true
         window.delegate = self
         window.keyHandler = { [weak self] event in
@@ -97,16 +108,21 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
 
         canvas.onAdd = { [weak self] annotation in self?.add(annotation) }
         canvas.onTextRequest = { [weak self] point in self?.beginText(at: point) }
+        canvas.onTextEditRequest = { [weak self] index in self?.beginTextEditing(index: index) }
         canvas.onCancel = { [weak self] in self?.handleEscape() }
         canvas.onTab = { [weak self] in self?.toggleLineArrow() }
         canvas.onLineWidthChange = { [weak self] width in
             self?.widthSlider?.doubleValue = width
+        }
+        canvas.onSelectionChange = { [weak self] _ in
+            self?.syncTextControls()
         }
         canvas.onEditBegin = { [weak self] in self?.pushUndoSnapshot() }
         canvas.onAnnotationsChanged = { [weak self] updated in
             guard let self else { return }
             self.annotations = updated
             self.updateHistoryButtons()
+            self.syncTextControls()
         }
         canvas.onImageRectChange = { [weak self] in
             guard let self else { return }
@@ -140,18 +156,10 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
             self.close()
             return nil
         }
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            Task { @MainActor in
-                self?.cancelIfOtherAppActivated(note)
-            }
-        }
         updateToolButtons()
         updateColorButtons()
         updateHistoryButtons()
+        syncTextControls()
         window.makeFirstResponder(canvas)
     }
 
@@ -171,6 +179,51 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         canvas.needsDisplay = true
         // 窗口真正上屏后再按鼠标位置更新一次，避免启动时指针已在截图内但工具栏仍隐藏。
         updateToolbarVisibilityAtCurrentMouse()
+        startPassthroughTimer()
+    }
+
+    // MARK: - 鼠标穿透
+
+    /// 全屏透明浮层只在截图和工具条热区内接收鼠标，其他区域直接穿透给其它应用。
+    /// 这样浮层可以一直 pin 在桌面上，既能继续拖动/编辑，也不会挡住后面的窗口。
+    private func startPassthroughTimer() {
+        guard passthroughTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateMousePassthrough()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        passthroughTimer = timer
+        updateMousePassthrough()
+    }
+
+    private func stopPassthroughTimer() {
+        passthroughTimer?.invalidate()
+        passthroughTimer = nil
+    }
+
+    private func updateMousePassthrough() {
+        guard let window, window.isVisible else { return }
+        let screenPoint = NSEvent.mouseLocation
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        let point = canvas.convert(windowPoint, from: nil)
+        updateToolbarVisibility(at: point)
+
+        let imageZone = canvas.imageRect.insetBy(dx: -8, dy: -8)
+        let toolbarZone = toolbar.frame.insetBy(dx: -8, dy: -8)
+        let textFieldZone = textField?.frame.insetBy(dx: -4, dy: -4)
+        let interactive = canvas.isMouseDown
+            || imageZone.contains(point)
+            || toolbarZone.contains(point)
+            || (textFieldZone?.contains(point) ?? false)
+        let shouldIgnore = !interactive
+        if window.ignoresMouseEvents != shouldIgnore {
+            window.ignoresMouseEvents = shouldIgnore
+            if shouldIgnore {
+                canvas.clearHover()
+            }
+        }
     }
 
     // MARK: - 工具条
@@ -218,6 +271,56 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
             colorButtons.append(button)
             stack.addArrangedSubview(button)
         }
+
+        let stylePopup = NSPopUpButton()
+        stylePopup.controlSize = .small
+        stylePopup.font = .systemFont(ofSize: 11)
+        stylePopup.addItems(withTitles: textStyleTitles)
+        stylePopup.target = self
+        stylePopup.action = #selector(changeTextStyle(_:))
+        stylePopup.toolTip = "文字效果：常规带阴影、描边为细黑边、填充带圆角底色（选中文字时修改当前文字）"
+        stylePopup.setAccessibilityLabel("文字样式")
+        stylePopup.translatesAutoresizingMaskIntoConstraints = false
+        stylePopup.widthAnchor.constraint(equalToConstant: 104).isActive = true
+        textStylePopup = stylePopup
+        stack.addArrangedSubview(stylePopup)
+
+        let fontLabel = NSTextField(labelWithString: "字号")
+        fontLabel.font = .systemFont(ofSize: 10)
+        fontLabel.textColor = .secondaryLabelColor
+        fontLabel.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(fontLabel)
+
+        let sizeField = NSTextField()
+        sizeField.controlSize = .small
+        sizeField.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        sizeField.alignment = .right
+        sizeField.isEditable = true
+        sizeField.isSelectable = true
+        sizeField.bezelStyle = .roundedBezel
+        sizeField.stringValue = "24"
+        sizeField.target = self
+        sizeField.action = #selector(changeFontSize(_:))
+        sizeField.delegate = self
+        let number = NumberFormatter()
+        number.numberStyle = .none
+        number.allowsFloats = false
+        number.minimum = 6
+        number.maximum = 600
+        number.usesGroupingSeparator = false
+        sizeField.formatter = number
+        sizeField.toolTip = "文字字号（图像像素 px），可直接输入，回车生效"
+        sizeField.setAccessibilityLabel("文字字号（像素）")
+        sizeField.translatesAutoresizingMaskIntoConstraints = false
+        sizeField.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        fontSizeField = sizeField
+        stack.addArrangedSubview(sizeField)
+
+        let pxLabel = NSTextField(labelWithString: "px")
+        pxLabel.font = .systemFont(ofSize: 10)
+        pxLabel.textColor = .secondaryLabelColor
+        pxLabel.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(pxLabel)
 
         let slider = NSSlider(value: 4, minValue: 1, maxValue: 16, target: self, action: #selector(changeWidth(_:)))
         slider.controlSize = .small
@@ -380,6 +483,7 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         canvas.tool = toolOrder[sender.tag]
         canvas.selectedIndex = nil
         updateToolButtons()
+        syncTextControls()
         window?.makeFirstResponder(canvas)
     }
 
@@ -405,6 +509,94 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
             canvas.annotations = annotations
         }
         window?.makeFirstResponder(canvas)
+    }
+
+    @objc private func changeTextStyle(_ sender: NSPopUpButton) {
+        guard textStyleValues.indices.contains(sender.indexOfSelectedItem) else { return }
+        let style = textStyleValues[sender.indexOfSelectedItem]
+        canvas.textOutlineRatio = style.outline
+        canvas.textBackgroundFill = style.background
+
+        if let index = canvas.selectedIndex,
+           annotations.indices.contains(index),
+           annotations[index].tool == .text {
+            pushUndoSnapshot()
+            annotations[index].textOutlineRatio = style.outline
+            annotations[index].textBackgroundFill = style.background
+            canvas.annotations = annotations
+            canvas.needsDisplay = true
+        }
+        syncTextControls()
+        window?.makeFirstResponder(canvas)
+    }
+
+    @objc private func changeFontSize(_ sender: NSTextField) {
+        applyFontSize(CGFloat(sender.integerValue))
+    }
+
+    private func applyFontSize(_ raw: CGFloat) {
+        guard !isApplyingFontSize else { return }
+        isApplyingFontSize = true
+        defer { isApplyingFontSize = false }
+        let size = min(600, max(6, raw.rounded()))
+
+        // 点击字号框会结束正在进行的文字输入；先提交再改字号。
+        if textField != nil {
+            finishTextEditing(commit: true)
+        }
+
+        guard let index = canvas.selectedIndex,
+              annotations.indices.contains(index),
+              annotations[index].tool == .text else {
+            canvas.textFontSize = size
+            syncTextControls()
+            window?.makeFirstResponder(canvas)
+            return
+        }
+
+        guard abs(annotations[index].fontSize - size) > 0.001 else {
+            syncTextControls()
+            window?.makeFirstResponder(canvas)
+            return
+        }
+        pushUndoSnapshot()
+        annotations[index].fontSize = size
+        canvas.textFontSize = size
+        canvas.annotations = annotations
+        canvas.needsDisplay = true
+        syncTextControls()
+        window?.makeFirstResponder(canvas)
+    }
+
+    /// 选中文字时把工具条的样式/字号同步到该文字；否则显示“新建文字”的默认值。
+    private func syncTextControls() {
+        let annotation = canvas.selectedIndex.flatMap {
+            annotations.indices.contains($0) ? annotations[$0] : nil
+        }
+        let text = annotation?.tool == .text ? annotation : nil
+
+        let style: (outline: CGFloat, background: Bool)
+        if let text {
+            style = (text.textOutlineRatio, text.textBackgroundFill)
+            canvas.textOutlineRatio = style.outline
+            canvas.textBackgroundFill = style.background
+            canvas.textFontSize = text.fontSize
+        } else {
+            style = (canvas.textOutlineRatio, canvas.textBackgroundFill)
+        }
+
+        if let popup = textStylePopup {
+            let index = textStyleValues.firstIndex {
+                $0.background == style.background && abs($0.outline - style.outline) < 0.001
+            } ?? 0
+            popup.selectItem(at: index)
+        }
+
+        // 用户正在输入字号时不要覆盖输入框内容。
+        if let field = fontSizeField, field.currentEditor() == nil {
+            let size = text?.fontSize ?? canvas.textFontSize
+            field.stringValue = String(Int(size.rounded()))
+        }
     }
 
     private func updateToolButtons() {
@@ -503,38 +695,133 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         updateHistoryButtons()
     }
 
-    private func updateTextFieldPosition() {
-        guard let field = textField, let point = textFieldPoint else { return }
-        let anchor = canvas.viewPoint(forImagePoint: point)
-        var origin = CGPoint(x: anchor.x, y: anchor.y - 14)
-        origin.x = min(max(8, origin.x), canvas.bounds.width - field.frame.width - 8)
-        origin.y = min(max(8, origin.y), canvas.bounds.height - field.frame.height - 8)
-        field.frame.origin = origin
+    /// 输入框字号和最终绘制使用同一套字体与像素尺寸，避免确认后“变大/变小”。
+    private func textFieldHeight(for font: NSFont) -> CGFloat {
+        ceil(font.ascender - font.descender + font.leading) + 8
     }
 
-    private func beginText(at point: CGPoint) {
+    /// 让 field editor 左上角与输入框完全重合，去掉系统默认的 2pt 文本内缩。
+    private func configureTextFieldEditor(_ field: NSTextField) {
+        guard let editor = field.currentEditor() as? NSTextView else { return }
+        editor.textContainerInset = .zero
+        editor.textContainer?.lineFragmentPadding = 0
+    }
+
+    private func updateTextFieldPosition() {
+        guard let field = textField, let point = textFieldPoint else { return }
+        let font = field.font ?? NSFont.systemFont(ofSize: 15, weight: .semibold)
+        let height = textFieldHeight(for: font)
+        let anchor = canvas.viewPoint(forImagePoint: point)
+        var frame = field.frame
+        frame.size.height = height
+        // NSTextView 是 flipped 的：文字基线 = 输入框顶边 - ascent。
+        var origin = CGPoint(x: anchor.x, y: anchor.y + font.ascender - height)
+        origin.x = min(max(8, origin.x), canvas.bounds.width - frame.width - 8)
+        origin.y = min(max(8, origin.y), canvas.bounds.height - height - 8)
+        frame.origin = origin
+        field.frame = frame
+    }
+
+    /// 输入框宽度跟随文字数量变化，最短 80pt，最长不超过画布。
+    private func resizeTextFieldToFit() {
+        guard let field = textField else { return }
+        let font = field.font ?? NSFont.systemFont(ofSize: 15, weight: .semibold)
+        let current = (field.currentEditor()?.string ?? field.stringValue)
+        let placeholderWidth = ((field.placeholderString ?? "") as NSString)
+            .size(withAttributes: [.font: font]).width
+        let emptyWidth = min(max(80, ceil(placeholderWidth) + 16), 200)
+        let textWidth = current.isEmpty
+            ? emptyWidth
+            : (current as NSString).size(withAttributes: [.font: font]).width
+        let width = min(max(80, ceil(textWidth) + 16), max(80, canvas.bounds.width - 16))
+        var frame = field.frame
+        frame.size.width = width
+        frame.size.height = textFieldHeight(for: font)
+        field.frame = frame
+        updateTextFieldPosition()
+    }
+
+    /// 双击已有文字：以原字号、原样式和原内容重新进入输入状态。
+    private func beginTextEditing(index: Int) {
+        guard annotations.indices.contains(index), annotations[index].tool == .text else { return }
+        beginText(at: annotations[index].start, editing: index)
+    }
+
+    private func beginText(at point: CGPoint, editing index: Int? = nil) {
         finishTextEditing(commit: true)
 
+        let editing = index.flatMap { annotations.indices.contains($0) ? annotations[$0] : nil }
+        let editingIndex = editing == nil ? nil : index
+        let startPoint = editing?.start ?? point
+        let displayScale = canvas.imageRect.width / max(canvas.imageSize.width, 1)
+        let fontSize = editing?.fontSize ?? canvas.textFontSize
+
+        // 输入框与最终绘制共用 annotation.fontSize × 显示缩放，不再夹到 14...36。
         let field = NSTextField()
         field.delegate = self
-        field.font = .systemFont(ofSize: 15)
-        field.textColor = canvas.color
-        field.placeholderString = "输入文字，回车确认"
+        let fieldFont = NSFont.systemFont(
+            ofSize: max(1, fontSize * displayScale),
+            weight: .semibold
+        )
+        field.font = fieldFont
+        field.cell?.usesSingleLineMode = true
+        field.lineBreakMode = .byClipping
+        let usesBackground = editing?.textBackgroundFill ?? canvas.textBackgroundFill
+        let textColor = editing?.color ?? canvas.color
+        field.textColor = usesBackground ? .white : textColor
+        field.stringValue = editing?.text ?? ""
+        field.placeholderString = "输入文字"
         field.focusRingType = .none
-        field.bezelStyle = .roundedBezel
+        field.isBezeled = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.backgroundColor = .clear
+        field.isEditable = true
+        field.isSelectable = true
+        field.wantsLayer = true
+        field.layer?.cornerRadius = usesBackground ? min(8, fieldFont.pointSize * 0.28) : 0
+        field.layer?.masksToBounds = usesBackground
+        field.layer?.backgroundColor = usesBackground ? textColor.cgColor : NSColor.clear.cgColor
         field.target = self
         field.action = #selector(textFieldSubmitted)
 
-        let anchor = canvas.viewPoint(forImagePoint: point)
-        var frame = CGRect(x: anchor.x, y: anchor.y - 14, width: 240, height: 28)
-        frame.origin.x = min(max(8, frame.minX), canvas.bounds.width - frame.width - 8)
-        frame.origin.y = min(max(8, frame.minY), canvas.bounds.height - frame.height - 8)
-        field.frame = frame
+        let anchor = canvas.viewPoint(forImagePoint: startPoint)
+        let height = textFieldHeight(for: fieldFont)
+        field.frame = CGRect(
+            x: anchor.x,
+            y: anchor.y + fieldFont.ascender - height,
+            width: 80,
+            height: height
+        )
 
+        canvas.clearHover()
+        canvas.isEditingText = true
+        canvas.editingAnnotationIndex = editingIndex
         canvas.addSubview(field, positioned: .above, relativeTo: toolbar)
         textField = field
-        textFieldPoint = point
+        textFieldPoint = startPoint
+        editingTextIndex = editingIndex
+        canvas.textFontSize = fontSize
+        if let editingIndex {
+            canvas.selectedIndex = editingIndex
+        }
+        resizeTextFieldToFit()
         window?.makeFirstResponder(field)
+        configureTextFieldEditor(field)
+        if let editor = field.currentEditor() {
+            editor.selectedRange = NSRange(location: 0, length: (editor.string as NSString).length)
+        }
+        syncTextControls()
+    }
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field === textField else { return }
+        configureTextFieldEditor(field)
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field === textField else { return }
+        resizeTextFieldToFit()
     }
 
     @objc private func textFieldSubmitted() {
@@ -546,23 +833,48 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         isCommittingText = true
         defer { isCommittingText = false }
 
-        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = field.currentEditor()?.string ?? field.stringValue
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let point = textFieldPoint
+        let editIndex = editingTextIndex
         field.removeFromSuperview()
         textField = nil
         textFieldPoint = nil
+        editingTextIndex = nil
+        canvas.editingAnnotationIndex = nil
+        canvas.isEditingText = false
 
-        if commit, !text.isEmpty, let point {
-            var annotation = Annotation(tool: .text, start: point, end: point)
-            annotation.text = text
-            annotation.color = canvas.color
-            annotation.fontSize = max(20, canvas.imageSize.height * 0.024)
-            add(annotation)
+        if commit, !text.isEmpty {
+            if let editIndex {
+                // 重新编辑只改文字内容，保留原位置、字号、旋转和描边/底色样式。
+                if annotations.indices.contains(editIndex) {
+                    if annotations[editIndex].text != text {
+                        pushUndoSnapshot()
+                        annotations[editIndex].text = text
+                        canvas.annotations = annotations
+                    }
+                    canvas.selectedIndex = editIndex
+                    canvas.needsDisplay = true
+                }
+            } else if let point {
+                var annotation = Annotation(tool: .text, start: point, end: point)
+                annotation.text = text
+                annotation.color = canvas.color
+                annotation.fontSize = canvas.textFontSize
+                annotation.textOutlineRatio = canvas.textOutlineRatio
+                annotation.textBackgroundFill = canvas.textBackgroundFill
+                add(annotation)
+            }
         }
+        syncTextControls()
         window?.makeFirstResponder(canvas)
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
+        if let field = obj.object as? NSTextField, field === fontSizeField {
+            applyFontSize(CGFloat(field.integerValue))
+            return
+        }
         finishTextEditing(commit: true)
     }
 
@@ -635,6 +947,7 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         canvas.needsDisplay = true
         // 窗口真正上屏后再按鼠标位置更新一次，避免启动时指针已在截图内但工具栏仍隐藏。
         updateToolbarVisibilityAtCurrentMouse()
+        updateMousePassthrough()
     }
 
     // MARK: - 键盘
@@ -685,15 +998,6 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
         if textField != nil {
             finishTextEditing(commit: false)
         }
-        close()
-    }
-
-    private func cancelIfOtherAppActivated(_ note: Notification) {
-        guard Prefs.cancelOnAppSwitch, window?.isVisible == true else { return }
-        let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            ?? NSWorkspace.shared.frontmostApplication
-        guard let activated,
-              activated.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         close()
     }
 
@@ -801,10 +1105,7 @@ final class InlineEditorController: NSWindowController, NSWindowDelegate, NSText
             NSEvent.removeMonitor(rightClickMonitor)
             self.rightClickMonitor = nil
         }
-        if let activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
-            self.activationObserver = nil
-        }
+        stopPassthroughTimer()
         onClose?()
         onClose = nil
     }

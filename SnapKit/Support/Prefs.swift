@@ -93,7 +93,7 @@ enum Prefs {
         set { defaults.set(newValue?.path, forKey: Key.saveDirectory) }
     }
 
-    /// 其他应用被激活时，自动取消当前截图；可在设置里关闭。
+    /// 其他应用被激活时，自动取消尚未完成的选区；不影响已完成的编辑浮层/贴图。
     static var cancelOnAppSwitch: Bool {
         get { defaults.object(forKey: Key.cancelOnAppSwitch) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.cancelOnAppSwitch) }

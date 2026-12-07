@@ -78,7 +78,19 @@ enum SelfTest {
 
         let mosaic = Annotation(tool: .mosaic, start: CGPoint(x: 180, y: 20), end: CGPoint(x: 280, y: 90))
 
-        let annotations = [arrow, rectangle, line, text, mosaic]
+        var outlinedText = Annotation(tool: .text, start: CGPoint(x: 140, y: 180), end: CGPoint(x: 140, y: 180))
+        outlinedText.text = "描边"
+        outlinedText.color = .systemRed
+        outlinedText.fontSize = 18
+        outlinedText.textOutlineRatio = 0.12
+
+        var backgroundText = Annotation(tool: .text, start: CGPoint(x: 220, y: 180), end: CGPoint(x: 220, y: 180))
+        backgroundText.text = "底色"
+        backgroundText.color = .systemBlue
+        backgroundText.fontSize = 18
+        backgroundText.textBackgroundFill = true
+
+        let annotations = [arrow, rectangle, line, text, mosaic, outlinedText, backgroundText]
         guard let rendered = ImageExporter.render(image: base, annotations: annotations) else {
             return ["合成返回 nil"]
         }

@@ -50,8 +50,10 @@ struct Annotation {
     var lineWidth: CGFloat = 4
     var text: String = ""
     var fontSize: CGFloat = 28
-    /// 文字横向拉伸比例；1 表示按字体自然宽度显示。
-    var textScaleX: CGFloat = 1
+    /// 文字描边宽度相对字号的比例；0 表示无描边。
+    var textOutlineRatio: CGFloat = 0
+    /// 是否给文字加圆角底色；底色使用 `color`，文字反白。
+    var textBackgroundFill: Bool = false
     /// 文字旋转弧度（顺时针为正）；其他图形暂不使用。
     var rotation: CGFloat = 0
 

@@ -18,7 +18,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let permissionButton = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let dockCheckbox = NSButton(checkboxWithTitle: "在 Dock 中显示图标", target: nil, action: nil)
     private let fastCaptureCheckbox = NSButton(checkboxWithTitle: "快速截图：直接复制到剪贴板", target: nil, action: nil)
-    private let cancelOnSwitchCheckbox = NSButton(checkboxWithTitle: "切换到其他应用时取消当前截图", target: nil, action: nil)
+    private let cancelOnSwitchCheckbox = NSButton(checkboxWithTitle: "切换到其他应用时取消当前选区", target: nil, action: nil)
     private let regionStatus = NSTextField(labelWithString: "")
     private let windowStatus = NSTextField(labelWithString: "")
     private let fullscreenStatus = NSTextField(labelWithString: "")
@@ -148,7 +148,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         cancelOnSwitchCheckbox.action = #selector(toggleCancelOnSwitch)
         root.addArrangedSubview(cancelOnSwitchCheckbox)
 
-        let cancelHint = NSTextField(labelWithString: "其他程序的窗口被激活时，自动取消当前选区或截图编辑浮层。")
+        let cancelHint = NSTextField(labelWithString: "切换应用只取消未完成的选区；已完成的浮层/贴图会保留，按 Esc 关闭。")
         cancelHint.font = .systemFont(ofSize: 11)
         cancelHint.textColor = .secondaryLabelColor
         root.addArrangedSubview(cancelHint)

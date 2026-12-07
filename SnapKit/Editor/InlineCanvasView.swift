@@ -53,6 +53,9 @@ final class InlineCanvasView: NSView {
             if let selectedIndex, !annotations.indices.contains(selectedIndex) {
                 self.selectedIndex = nil
             }
+            if let hoveredIndex, !annotations.indices.contains(hoveredIndex) {
+                self.hoveredIndex = nil
+            }
             needsDisplay = true
         }
     }
@@ -72,9 +75,21 @@ final class InlineCanvasView: NSView {
     }
     var color: NSColor = .systemRed
     var lineWidth: CGFloat = 4
+    /// 新建文字的描边比例与底色开关；选中已有文字时会从该文字同步。
+    var textOutlineRatio: CGFloat = 0
+    var textBackgroundFill = false
+    /// 新建文字的默认字号（图像像素）；选中文字时同步该字号，可直接在工具条改。
+    var textFontSize: CGFloat = 24
+    /// 文字输入期间暂停悬停高亮。
+    var isEditingText = false {
+        didSet {
+            if isEditingText { setHovered(nil) }
+        }
+    }
 
     var onAdd: ((Annotation) -> Void)?
     var onTextRequest: ((CGPoint) -> Void)?
+    var onTextEditRequest: ((Int) -> Void)?
     var onCancel: (() -> Void)?
     var onTab: (() -> Void)?
     var onLineWidthChange: ((CGFloat) -> Void)?
@@ -88,6 +103,13 @@ final class InlineCanvasView: NSView {
     }
 
     private var draft: Annotation?
+    /// 正在用输入框编辑的文字标注；绘制时跳过它，避免和输入框叠出重影。
+    var editingAnnotationIndex: Int? {
+        didSet { needsDisplay = true }
+    }
+    private var hoveredIndex: Int?
+    private var trackingArea: NSTrackingArea?
+    private(set) var isMouseDown = false
     private var moveStartPoint: CGPoint?
     private var moveStartRect: CGRect?
     private var editIndex: Int?
@@ -122,6 +144,9 @@ final class InlineCanvasView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { false }
 
+    /// 非活动窗口的第一次点击也直接落入选区/标注，而不是只用来激活窗口。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func resetCursorRects() {
         let cursor: NSCursor
         if tool == .select {
@@ -131,12 +156,58 @@ final class InlineCanvasView: NSView {
         }
         addCursorRect(imageRect, cursor: cursor)
 
-        guard let selectedIndex, annotations.indices.contains(selectedIndex),
-              tool != .select else { return }
+        guard let selectedIndex, annotations.indices.contains(selectedIndex) else { return }
         for (handle, point) in handlePoints(for: annotations[selectedIndex]) {
             addCursorRect(handleRect(at: point), cursor: handle.cursor)
         }
     }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard !isMouseDown, !isEditingText else { return }
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHovered(nil)
+    }
+
+    private func updateHover(at point: CGPoint) {
+        guard imageRect.contains(point) else {
+            setHovered(nil)
+            return
+        }
+        setHovered(topmostIndex(at: imagePoint(from: point)))
+    }
+
+    private func setHovered(_ index: Int?) {
+        guard hoveredIndex != index else { return }
+        hoveredIndex = index
+        needsDisplay = true
+        window?.invalidateCursorRects(for: self)
+    }
+
+    /// 进入文字编辑时清掉悬停高亮，避免输入框和阴影叠在一起。
+    func clearHover() {
+        setHovered(nil)
+    }
+
+    /// 诊断用：当前鼠标悬停的标注索引。
+    var hoveredAnnotationIndex: Int? { hoveredIndex }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -170,8 +241,13 @@ final class InlineCanvasView: NSView {
         ctx.clip(to: imageRect)
         ctx.translateBy(x: imageRect.minX, y: imageRect.minY)
         ctx.scaleBy(x: scale, y: scale)
+        var visibleAnnotations = annotations
+        if let editingAnnotationIndex,
+           visibleAnnotations.indices.contains(editingAnnotationIndex) {
+            visibleAnnotations.remove(at: editingAnnotationIndex)
+        }
         AnnotationRenderer.draw(
-            annotations,
+            visibleAnnotations,
             in: ctx,
             source: sourceImage,
             imageSize: imageSize,
@@ -188,7 +264,16 @@ final class InlineCanvasView: NSView {
         }
         ctx.restoreGState()
 
-        if let selectedIndex, annotations.indices.contains(selectedIndex) {
+        if let hoveredIndex,
+           hoveredIndex != selectedIndex,
+           hoveredIndex != editingAnnotationIndex,
+           annotations.indices.contains(hoveredIndex) {
+            drawHoverHighlight(for: annotations[hoveredIndex])
+        }
+
+        if let selectedIndex,
+           selectedIndex != editingAnnotationIndex,
+           annotations.indices.contains(selectedIndex) {
             drawSelection(for: annotations[selectedIndex])
         }
 
@@ -223,9 +308,40 @@ final class InlineCanvasView: NSView {
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         guard imageRect.contains(point) else { return }
+
+        isMouseDown = true
+        setHovered(nil)
+        // 浮层在无焦点时仍然可见；点击截图本身时把焦点拿回来。
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        window?.makeKey()
         window?.makeFirstResponder(self)
 
         let imagePoint = self.imagePoint(from: point)
+
+        // 已选中的标注优先响应控制点，不要求当前工具与标注类型一致。
+        if let index = selectedIndex,
+           annotations.indices.contains(index),
+           let handle = hitEditHandle(at: point, annotation: annotations[index]) {
+            beginEditing(index: index, at: imagePoint, handle: handle, modifiers: event.modifierFlags)
+            activeHandle?.cursor.set()
+            return
+        }
+
+        // 单击任意已绘制标注：进入编辑态并等待拖动/改色；文字双击进入内容编辑。
+        if let index = topmostIndex(at: imagePoint) {
+            if annotations[index].tool == .text, event.clickCount >= 2 {
+                selectedIndex = index
+                isMouseDown = false
+                onTextEditRequest?(index)
+                return
+            }
+            beginEditing(index: index, at: imagePoint, handle: nil, modifiers: event.modifierFlags)
+            return
+        }
+
+        selectedIndex = nil
 
         if tool == .select {
             moveStartPoint = point
@@ -234,25 +350,8 @@ final class InlineCanvasView: NSView {
             return
         }
 
-        // 已选中的标注优先响应控制点：控制点在形状本体命中之上的层级。
-        if let index = selectedIndex,
-           annotations.indices.contains(index),
-           annotations[index].tool == tool,
-           let handle = hitEditHandle(at: point, annotation: annotations[index]) {
-            beginEditing(index: index, at: imagePoint, handle: handle, modifiers: event.modifierFlags)
-            activeHandle?.cursor.set()
-            return
-        }
-
-        // 当前工具与已绘制形状同类型时，优先选中它，而不是继续叠画。
-        if let index = hitIndex(at: imagePoint, tool: tool) {
-            beginEditing(index: index, at: imagePoint, handle: nil, modifiers: event.modifierFlags)
-            return
-        }
-
-        selectedIndex = nil
-
         if tool == .text {
+            isMouseDown = false
             onTextRequest?(imagePoint)
             return
         }
@@ -287,13 +386,7 @@ final class InlineCanvasView: NSView {
     override func mouseDragged(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
 
-        if tool == .select {
-            guard let start = moveStartPoint, let startRect = moveStartRect else { return }
-            let moved = startRect.offsetBy(dx: point.x - start.x, dy: point.y - start.y)
-            imageRect = clampedImageRect(moved)
-            return
-        }
-
+        // 选中标注后，即使当前工具是“鼠标”，拖动也编辑标注而不是拖截图。
         if editIndex != nil {
             let imagePoint = self.imagePoint(from: point)
             guard let start = editStartPoint, let original = editOriginal else { return }
@@ -340,6 +433,13 @@ final class InlineCanvasView: NSView {
             return
         }
 
+        if tool == .select {
+            guard let start = moveStartPoint, let startRect = moveStartRect else { return }
+            let moved = startRect.offsetBy(dx: point.x - start.x, dy: point.y - start.y)
+            imageRect = clampedImageRect(moved)
+            return
+        }
+
         guard var annotation = draft else { return }
         let imagePoint = self.imagePoint(from: point)
         annotation.end = imagePoint
@@ -361,6 +461,11 @@ final class InlineCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        isMouseDown = false
+        if !isEditingText {
+            updateHover(at: convert(event.locationInWindow, from: nil))
+        }
+
         if editIndex != nil {
             editIndex = nil
             editStartPoint = nil
@@ -408,6 +513,43 @@ final class InlineCanvasView: NSView {
     }
 
     // MARK: - 选中与二次编辑
+
+
+    /// 悬停标注时在边缘画一层柔和阴影，提示“这里可单击编辑”。
+    private func drawHoverHighlight(for annotation: Annotation) {
+        let path = hoverPath(for: annotation)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
+        shadow.shadowBlurRadius = 9
+        shadow.shadowOffset = .zero
+        shadow.set()
+        NSColor.systemBlue.withAlphaComponent(0.92).setStroke()
+        path.lineJoinStyle = .round
+        path.lineWidth = 1.5
+        path.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func hoverPath(for annotation: Annotation) -> NSBezierPath {
+        if annotation.tool == .text {
+            let corners = handlePoints(for: annotation)
+                .filter { $0.0 != .rotate }
+                .map(\.1)
+            if corners.count == 4 {
+                let path = NSBezierPath()
+                path.move(to: corners[0])
+                for point in corners.dropFirst() { path.line(to: point) }
+                path.close()
+                return path
+            }
+        }
+        return NSBezierPath(
+            roundedRect: selectionViewRect(for: annotation).insetBy(dx: -1, dy: -1),
+            xRadius: 4,
+            yRadius: 4
+        )
+    }
 
     private func drawSelection(for annotation: Annotation) {
         // 线/箭头没有可拉伸的矩形包围盒，只显示两个端点。
@@ -590,14 +732,7 @@ final class InlineCanvasView: NSView {
                 height: (ys.max() ?? 0) - (ys.min() ?? 0)
             )
         case .text:
-            let font = NSFont.systemFont(ofSize: annotation.fontSize, weight: .semibold)
-            let width = (annotation.text as NSString).size(withAttributes: [.font: font]).width
-            return CGRect(
-                x: annotation.start.x,
-                y: annotation.start.y - annotation.fontSize,
-                width: max(4, width * max(annotation.textScaleX, 0.01)),
-                height: annotation.fontSize * 1.3
-            )
+            return AnnotationRenderer.textRect(for: annotation, scale: 1)
         case .select:
             return .zero
         default:
@@ -675,13 +810,8 @@ final class InlineCanvasView: NSView {
             return copy
         case .text:
             var copy = annotation
-            let fontSize = max(10, new.height / 1.3)
-            let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-            let naturalWidth = (annotation.text as NSString).size(withAttributes: [.font: font]).width
-            copy.fontSize = fontSize
-            copy.start = CGPoint(x: new.minX, y: new.minY + fontSize)
+            copy.start = CGPoint(x: new.minX, y: new.minY + annotation.fontSize)
             copy.end = copy.start
-            copy.textScaleX = naturalWidth > 0.1 ? max(0.05, new.width / naturalWidth) : 1
             return copy
         default:
             var copy = annotation
@@ -726,21 +856,39 @@ final class InlineCanvasView: NSView {
         let v = CGPoint(x: -sin(newRotation), y: cos(newRotation))
         let dx = point.x - opposite.x
         let dy = point.y - opposite.y
-        let width = max(8, abs(dx * u.x + dy * u.y))
-        let height = max(8, abs(dx * v.x + dy * v.y))
+        let draggedWidth = max(8, abs(dx * u.x + dy * u.y))
+        let draggedHeight = max(8, abs(dx * v.x + dy * v.y))
+
+        // 文字只能整体缩放：横向/纵向取变化更明显的一边，换算成字号倍率。
+        let widthRatio = draggedWidth / max(old.width, 0.001)
+        let heightRatio = draggedHeight / max(old.height, 0.001)
+        let ratio = abs(log(max(widthRatio, 0.001))) >= abs(log(max(heightRatio, 0.001)))
+            ? widthRatio
+            : heightRatio
+        let fontSize = max(8, annotation.fontSize * ratio)
+
+        let padding = AnnotationRenderer.textExtraPadding(
+            for: annotation,
+            fontPointSize: fontSize
+        )
+        let contentWidth = naturalTextWidth(annotation.text, fontSize: fontSize)
+        let newWidth = max(8, contentWidth + padding * 2)
+        let newFont = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let newAscent = newFont.ascender
+        let newDescent = max(0, -newFont.descender)
+        let newLeading = max(0, newFont.leading)
+        let newHeight = newAscent + newDescent + newLeading + padding * 2
         let newCenter = CGPoint(
-            x: opposite.x + u.x * signs.x * width / 2 + v.x * signs.y * height / 2,
-            y: opposite.y + u.y * signs.x * width / 2 + v.y * signs.y * height / 2
+            x: opposite.x + u.x * signs.x * newWidth / 2 + v.x * signs.y * newHeight / 2,
+            y: opposite.y + u.y * signs.x * newWidth / 2 + v.y * signs.y * newHeight / 2
         )
 
         var copy = annotation
         copy.rotation = newRotation
-        let fontSize = max(8, height / 1.3)
         copy.fontSize = fontSize
-        copy.textScaleX = max(0.05, width / naturalTextWidth(annotation.text, fontSize: fontSize))
         copy.start = CGPoint(
-            x: newCenter.x - width / 2,
-            y: newCenter.y - height / 2 + fontSize
+            x: newCenter.x - newWidth / 2 + padding,
+            y: newCenter.y - newHeight / 2 + newDescent + padding
         )
         copy.end = copy.start
         return copy
@@ -774,9 +922,9 @@ final class InlineCanvasView: NSView {
         )
     }
 
-    private func hitIndex(at point: CGPoint, tool: AnnotationTool) -> Int? {
-        guard tool != .select else { return nil }
-        for index in annotations.indices.reversed() where annotations[index].tool == tool {
+    /// 最上层的可编辑标注；与当前选中的绘图工具无关。
+    private func topmostIndex(at point: CGPoint) -> Int? {
+        for index in annotations.indices.reversed() {
             if hit(annotations[index], at: point) { return index }
         }
         return nil

@@ -8,6 +8,9 @@ enum SnapshotTool {
         CommandLine.arguments.contains("--snapshot-ocr-hud") ||
         CommandLine.arguments.contains("--snapshot-pin") ||
         CommandLine.arguments.contains("--snapshot-annotation") ||
+        CommandLine.arguments.contains("--snapshot-text-style") ||
+        CommandLine.arguments.contains("--snapshot-text-input") ||
+        CommandLine.arguments.contains("--editor-persistence-test") ||
         CommandLine.arguments.contains("--annotation-test") ||
         CommandLine.arguments.contains("--pin-window-test") ||
         CommandLine.arguments.contains("--fast-capture-test") ||
@@ -23,6 +26,18 @@ enum SnapshotTool {
         }
         if CommandLine.arguments.contains("--snapshot-annotation") {
             snapshotAnnotationSelection()
+            return
+        }
+        if CommandLine.arguments.contains("--snapshot-text-style") {
+            snapshotTextStyles()
+            return
+        }
+        if CommandLine.arguments.contains("--snapshot-text-input") {
+            snapshotTextInput()
+            return
+        }
+        if CommandLine.arguments.contains("--editor-persistence-test") {
+            editorPersistenceTest()
             return
         }
         if CommandLine.arguments.contains("--annotation-test") {
@@ -94,6 +109,17 @@ enum SnapshotTool {
         }
     }
 
+    private static func findFontSizeField(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField,
+           field.accessibilityLabel() == "文字字号（像素）" {
+            return field
+        }
+        for subview in view.subviews {
+            if let found = findFontSizeField(in: subview) { return found }
+        }
+        return nil
+    }
+
     private static func annotationEditingTest() {
         var ok = true
 
@@ -119,7 +145,8 @@ enum SnapshotTool {
             _ type: NSEvent.EventType,
             _ point: CGPoint,
             _ flags: NSEvent.ModifierFlags,
-            _ window: NSWindow
+            _ window: NSWindow,
+            clickCount: Int = 1
         ) -> NSEvent? {
             NSEvent.mouseEvent(
                 with: type,
@@ -129,7 +156,7 @@ enum SnapshotTool {
                 windowNumber: window.windowNumber,
                 context: nil,
                 eventNumber: 0,
-                clickCount: 1,
+                clickCount: clickCount,
                 pressure: 0.5
             )
         }
@@ -207,6 +234,33 @@ enum SnapshotTool {
         ok = ok && arrowCanvas.annotations[0].end.x == 300
         arrowWindow.close()
 
+        // 悬停出现边缘阴影；任意绘图工具单击既有标注都进入编辑态并能直接拖动。
+        let (hoverWindow, hoverCanvas) = makeCanvas()
+        hoverCanvas.annotations = [rectangle]
+        hoverCanvas.tool = .ellipse
+        let hoverCenter = hoverCanvas.viewPoint(forImagePoint: CGPoint(x: 150, y: 150))
+        if let move = mouse(.mouseMoved, hoverCenter, [], hoverWindow) { hoverCanvas.mouseMoved(with: move) }
+        print("step1c2 hovered=\(String(describing: hoverCanvas.hoveredAnnotationIndex))")
+        ok = ok && hoverCanvas.hoveredAnnotationIndex == 0
+
+        if let down = mouse(.leftMouseDown, hoverCenter, [], hoverWindow) { hoverCanvas.mouseDown(with: down) }
+        if let up = mouse(.leftMouseUp, hoverCenter, [], hoverWindow) { hoverCanvas.mouseUp(with: up) }
+        let selectedWithMouse = hoverCanvas.selectedIndex == 0
+        let imageRectBeforeDrag = hoverCanvas.imageRect
+        let startBeforeDrag = hoverCanvas.annotations[0].start
+        if let down = mouse(.leftMouseDown, hoverCenter, [], hoverWindow) { hoverCanvas.mouseDown(with: down) }
+        if let drag = mouse(.leftMouseDragged, CGPoint(x: hoverCenter.x + 30, y: hoverCenter.y + 20), [], hoverWindow) {
+            hoverCanvas.mouseDragged(with: drag)
+        }
+        if let up = mouse(.leftMouseUp, CGPoint(x: hoverCenter.x + 30, y: hoverCenter.y + 20), [], hoverWindow) {
+            hoverCanvas.mouseUp(with: up)
+        }
+        let movedWithMouse = hoverCanvas.annotations[0].start != startBeforeDrag
+        let imageStayed = hoverCanvas.imageRect == imageRectBeforeDrag
+        print("step1c3 selected=\(selectedWithMouse) moved=\(movedWithMouse) imageStayed=\(imageStayed)")
+        ok = ok && selectedWithMouse && movedWithMouse && imageStayed
+        hoverWindow.close()
+
         // 文字四角缩放字号，上方圆点旋转，Shift + 四角恢复水平。
         let (textWindow, textCanvas) = makeCanvas()
         var text = Annotation(
@@ -224,14 +278,7 @@ enum SnapshotTool {
         if let up = mouse(.leftMouseUp, textBody, [], textWindow) { textCanvas.mouseUp(with: up) }
 
         func textGeometry(_ annotation: Annotation) -> CGRect {
-            let font = NSFont.systemFont(ofSize: annotation.fontSize, weight: .semibold)
-            let width = (annotation.text as NSString).size(withAttributes: [.font: font]).width
-            return CGRect(
-                x: annotation.start.x,
-                y: annotation.start.y - annotation.fontSize,
-                width: width * annotation.textScaleX,
-                height: annotation.fontSize * 1.3
-            )
+            AnnotationRenderer.textRect(for: annotation, scale: 1)
         }
         func rotate(_ point: CGPoint, around center: CGPoint, by angle: CGFloat) -> CGPoint {
             let c = cos(angle), s = sin(angle)
@@ -245,8 +292,8 @@ enum SnapshotTool {
         if let drag = mouse(.leftMouseDragged, CGPoint(x: topRight.x + 50, y: topRight.y + 10), [], textWindow) { textCanvas.mouseDragged(with: drag) }
         if let up = mouse(.leftMouseUp, CGPoint(x: topRight.x + 50, y: topRight.y + 10), [], textWindow) { textCanvas.mouseUp(with: up) }
         let scaled = textCanvas.annotations[0]
-        print("step1d textSelected=\(String(describing: textCanvas.selectedIndex)) scaleX=\(scaled.textScaleX) fontSize=\(scaled.fontSize)")
-        ok = ok && scaled.textScaleX > 1 && scaled.fontSize > 28
+        print("step1d textSelected=\(String(describing: textCanvas.selectedIndex)) fontSize=\(scaled.fontSize) width=\(textGeometry(scaled).width)")
+        ok = ok && scaled.fontSize > 28
 
         geometry = textGeometry(scaled)
         let textCenter = CGPoint(x: geometry.midX, y: geometry.midY)
@@ -371,6 +418,94 @@ enum SnapshotTool {
                 ok = ok && canvas.tool == .line && canvas.annotations[arrowIndex].tool == .line
                 if let tab = key(48, "\t", []) { _ = editorWindow.keyHandler?(tab) }
                 ok = ok && canvas.tool == .arrow && canvas.annotations[arrowIndex].tool == .arrow
+
+                // 文字输入框必须透明，且宽度随输入内容增长。
+                canvas.tool = .text
+                let textStart = canvas.viewPoint(forImagePoint: CGPoint(x: 300, y: 220))
+                if let down = mouse(.leftMouseDown, textStart, [], controller.window!) { canvas.mouseDown(with: down) }
+                if let up = mouse(.leftMouseUp, textStart, [], controller.window!) { canvas.mouseUp(with: up) }
+                if let field = canvas.subviews.compactMap({ $0 as? NSTextField }).first {
+                    let transparent = !field.drawsBackground && !field.isBezeled && !field.isBordered
+                    let initialWidth = field.frame.width
+                    let scale = canvas.imageRect.width / CGFloat(canvas.sourceImage.width)
+                    let expectedFieldFont = canvas.textFontSize * scale
+                    let fontMatches = abs((field.font?.pointSize ?? 0) - expectedFieldFont) < 0.01
+                    let editingHidden = canvas.editingAnnotationIndex == nil
+                    if let editor = field.currentEditor() {
+                        editor.string = "文字输入框宽度测试"
+                    } else {
+                        field.stringValue = "文字输入框宽度测试"
+                    }
+                    controller.controlTextDidChange(
+                        Notification(name: NSControl.textDidChangeNotification, object: field)
+                    )
+                    print("step8 fieldTransparent=\(transparent) width=\(initialWidth)->\(field.frame.width) fontMatches=\(fontMatches) editingHidden=\(editingHidden)")
+                    ok = ok && transparent
+                    ok = ok && field.frame.width > initialWidth
+                    ok = ok && fontMatches
+                    ok = ok && editingHidden
+
+                    // 回车提交后，双击这段文字应回填原内容并允许改写。
+                    if let action = field.action {
+                        NSApp.sendAction(action, to: field.target, from: field)
+                    }
+                    // 默认鼠标工具下也应能双击文字重新编辑。
+                    canvas.tool = .select
+                    let textIndex = canvas.annotations.indices.last {
+                        canvas.annotations[$0].tool == .text
+                    }
+                    if let textIndex {
+                        let before = canvas.annotations[textIndex]
+                        let committedSize = abs(before.fontSize - canvas.textFontSize) < 0.001
+                        let fontField = findFontSizeField(in: canvas)
+                        var controlApplied = false
+                        if let fontField {
+                            let shown = fontField.integerValue
+                            fontField.stringValue = "48"
+                            if let action = fontField.action {
+                                NSApp.sendAction(action, to: fontField.target, from: fontField)
+                            }
+                            controlApplied = abs(canvas.annotations[textIndex].fontSize - 48) < 0.001
+                            print("step8b fontControlShouldShow=\(shown) fontControlApplied=\(controlApplied)")
+                        } else {
+                            print("step8b fontControl missing")
+                        }
+                        ok = ok && committedSize && controlApplied
+                        let textBeforeEdit = canvas.annotations[textIndex]
+                        let rect = AnnotationRenderer.textRect(for: textBeforeEdit, scale: 1)
+                        let textPoint = canvas.viewPoint(forImagePoint: CGPoint(x: rect.midX, y: rect.midY))
+                        if let down = mouse(.leftMouseDown, textPoint, [], controller.window!, clickCount: 2) {
+                            canvas.mouseDown(with: down)
+                        }
+                        if let editField = canvas.subviews.compactMap({ $0 as? NSTextField }).first {
+                            let prefilled = editField.stringValue == textBeforeEdit.text
+                            let editFontMatches = abs((editField.font?.pointSize ?? 0) - textBeforeEdit.fontSize * scale) < 0.01
+                            let editAnnotationHidden = canvas.editingAnnotationIndex == textIndex
+                            if let editor = editField.currentEditor() {
+                                editor.string = "重新编辑成功"
+                            } else {
+                                editField.stringValue = "重新编辑成功"
+                            }
+                            if let action = editField.action {
+                                NSApp.sendAction(action, to: editField.target, from: editField)
+                            }
+                            let edited = canvas.annotations.indices.contains(textIndex)
+                                && canvas.annotations[textIndex].text == "重新编辑成功"
+                            let fontSizeKept = abs(canvas.annotations[textIndex].fontSize - textBeforeEdit.fontSize) < 0.001
+                            print("step9 textPrefilled=\(prefilled) edited=\(edited) fontSizeKept=\(fontSizeKept) fontMatches=\(editFontMatches) hidden=\(editAnnotationHidden)")
+                            ok = ok && prefilled && edited && fontSizeKept && editFontMatches && editAnnotationHidden
+                        } else {
+                            print("step9 edit field missing")
+                            ok = false
+                        }
+                    } else {
+                        print("step9 committed text missing")
+                        ok = false
+                    }
+                } else {
+                    print("step8 field missing")
+                    ok = false
+                }
             } else {
                 ok = false
             }
@@ -503,6 +638,175 @@ enum SnapshotTool {
         }
     }
 
+
+    private static func snapshotTextStyles() {
+        let size = NSSize(width: 720, height: 360)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let background = NSImage(size: NSSize(width: 640, height: 300))
+        background.lockFocus()
+        NSColor(calibratedWhite: 0.93, alpha: 1).setFill()
+        NSRect(x: 0, y: 0, width: 640, height: 300).fill()
+        background.unlockFocus()
+        let backgroundImage = background.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+
+        let canvas = InlineCanvasView(
+            image: backgroundImage,
+            imageRect: CGRect(x: 40, y: 40, width: 640, height: 300)
+        )
+        canvas.frame = CGRect(origin: .zero, size: size)
+
+        func sample(_ text: String, y: CGFloat, outline: CGFloat, background: Bool) -> Annotation {
+            var annotation = Annotation(
+                tool: .text,
+                start: CGPoint(x: 80, y: y),
+                end: CGPoint(x: 80, y: y)
+            )
+            annotation.text = text
+            annotation.color = .systemRed
+            annotation.fontSize = 48
+            annotation.textOutlineRatio = outline
+            annotation.textBackgroundFill = background
+            return annotation
+        }
+
+        canvas.annotations = [
+            sample("常规：阴影", y: 210, outline: 0, background: false),
+            sample("描边：细描边", y: 130, outline: 0.05, background: false),
+            sample("填充：底色", y: 50, outline: 0, background: true)
+        ]
+        canvas.tool = .select
+        window.contentView = canvas
+        window.orderFrontRegardless()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            snapshot(window, to: "/tmp/snapkit-text-styles.png")
+            NSApp.terminate(nil)
+        }
+    }
+
+
+    private static func snapshotTextInput() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            NSApp.terminate(nil)
+            return
+        }
+        let image = demoImage()
+        let rect = CGRect(
+            x: screen.frame.midX - CGFloat(image.width) / 2,
+            y: screen.frame.midY - CGFloat(image.height) / 2,
+            width: CGFloat(image.width),
+            height: CGFloat(image.height)
+        )
+        // 让指针落在截图内，快照里能看到工具条。
+        CGWarpMouseCursorPosition(CGPoint(x: rect.midX, y: rect.midY))
+        let controller = InlineEditorController(image: image, screen: screen, captureRect: rect)
+        controller.showWindow(nil)
+        guard let canvas = controller.window?.contentView as? InlineCanvasView else {
+            NSApp.terminate(nil)
+            return
+        }
+
+        let fillMode = CommandLine.arguments.contains("--fill-text")
+        if fillMode {
+            canvas.textBackgroundFill = true
+        }
+        canvas.tool = .text
+        let point = canvas.viewPoint(forImagePoint: CGPoint(x: 260, y: 260))
+        if let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: point,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: controller.window?.windowNumber ?? 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0.5
+        ) {
+            canvas.mouseDown(with: down)
+        }
+        if let field = canvas.subviews.compactMap({ $0 as? NSTextField }).first,
+           let editor = field.currentEditor() {
+            editor.string = "透明输入框会随文字变宽"
+            controller.controlTextDidChange(
+                Notification(name: NSControl.textDidChangeNotification, object: field)
+            )
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            let suffix = fillMode ? "-fill" : ""
+            if let window = controller.window {
+                snapshot(window, to: "/tmp/snapkit-text-input\(suffix).png")
+            }
+            if let field = canvas.subviews.compactMap({ $0 as? NSTextField }).first,
+               let action = field.action {
+                NSApp.sendAction(action, to: field.target, from: field)
+            }
+            canvas.selectedIndex = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                if let window = controller.window {
+                    snapshot(window, to: "/tmp/snapkit-text-committed\(suffix).png")
+                }
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+
+    private static func editorPersistenceTest() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            print("EDITOR PASSTHROUGH: FAIL no screen")
+            exit(1)
+        }
+        let image = demoImage()
+        let rect = CGRect(
+            x: screen.frame.midX - CGFloat(image.width) / 2,
+            y: screen.frame.midY - CGFloat(image.height) / 2,
+            width: CGFloat(image.width),
+            height: CGFloat(image.height)
+        )
+        let originalMouse = NSEvent.mouseLocation
+
+        let controller = InlineEditorController(image: image, screen: screen, captureRect: rect)
+        controller.showWindow(nil)
+        guard let window = controller.window,
+              let canvas = window.contentView as? InlineCanvasView else {
+            print("EDITOR PASSTHROUGH: FAIL no window")
+            exit(1)
+        }
+        let visibleAfterShow = window.isVisible
+
+        // 指针在截图外：应保留窗口但鼠标穿透。
+        CGWarpMouseCursorPosition(CGPoint(x: screen.frame.minX + 8, y: screen.frame.minY + 8))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        let outsideIgnored = window.ignoresMouseEvents
+        let survivedOutside = window.isVisible
+
+        // 指针回到截图内：恢复接收鼠标，可继续拖拽/编辑。
+        CGWarpMouseCursorPosition(CGPoint(x: rect.midX, y: rect.midY))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        let insideInteractive = !window.ignoresMouseEvents
+        let firstClickAccepted = canvas.acceptsFirstMouse(for: nil)
+        let stillVisible = window.isVisible
+
+        // 再移出：重新穿透，证明不是一次性状态。
+        CGWarpMouseCursorPosition(CGPoint(x: screen.frame.minX + 8, y: screen.frame.minY + 8))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        let outsideIgnoredAgain = window.ignoresMouseEvents
+
+        let ok = visibleAfterShow && survivedOutside && outsideIgnored
+            && insideInteractive && firstClickAccepted && stillVisible && outsideIgnoredAgain
+        print("EDITOR PASSTHROUGH: \(ok ? "OK" : "FAIL") visible=\(visibleAfterShow) outsideIgnored=\(outsideIgnored) insideInteractive=\(insideInteractive) firstClick=\(firstClickAccepted) visible=\(stillVisible) outsideAgain=\(outsideIgnoredAgain)")
+        controller.close()
+        CGWarpMouseCursorPosition(originalMouse)
+        exit(ok ? 0 : 1)
+    }
+
     private static func snapshotAnnotationSelection() {
         let size = NSSize(width: 720, height: 480)
         let window = NSWindow(
@@ -562,7 +866,25 @@ enum SnapshotTool {
                 canvas.selectedIndex = 1
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                     snapshot(window, to: "/tmp/snapkit-text-selection.png")
-                    NSApp.terminate(nil)
+                    canvas.selectedIndex = nil
+                    let hoverPoint = canvas.viewPoint(forImagePoint: CGPoint(x: 150, y: 150))
+                    if let move = NSEvent.mouseEvent(
+                        with: .mouseMoved,
+                        location: hoverPoint,
+                        modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: window.windowNumber,
+                        context: nil,
+                        eventNumber: 0,
+                        clickCount: 1,
+                        pressure: 0
+                    ) {
+                        canvas.mouseMoved(with: move)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        snapshot(window, to: "/tmp/snapkit-hover.png")
+                        NSApp.terminate(nil)
+                    }
                 }
             }
         }
